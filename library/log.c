@@ -141,7 +141,11 @@ static int deleteOldLogs(const char* folderPath, int daysToKeep) {
         if (entry->d_type != DT_REG && entry->d_type != DT_UNKNOWN) continue;   /* some file systems do not say: lstat() below */
         if (strncmp(entry->d_name, LOG_FILENAME_PREFIX, strlen(LOG_FILENAME_PREFIX)) != 0) continue;
 
-        snprintf(filePath, sizeof(filePath), "%s%s", folderPath, entry->d_name);
+        size_t folderLen = strlen(folderPath);
+        size_t nameLen = strlen(entry->d_name);
+        if (folderLen + nameLen >= sizeof(filePath)) continue;
+        memcpy(filePath, folderPath, folderLen);
+        memcpy(filePath + folderLen, entry->d_name, nameLen + 1);
         if (lstat(filePath, &fileStat) != 0 || !S_ISREG(fileStat.st_mode)) continue;
 
         long long fileDate = getDateNumeric(entry->d_name + strlen(LOG_FILENAME_PREFIX));

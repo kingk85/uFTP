@@ -60,7 +60,7 @@ jobs:
         run: |
           mkdir -p build/modules
           # a warning is a failure (the daemon.c ones of old are the only known and are not counted)
-          eval make ${{ matrix.make }} 2>&1 | tee build.log
+          make ${{ matrix.make }} 2>&1 | tee build.log
           test -x build/uFTP
           if grep -E "warning:" build.log | grep -v "daemon.c"; then echo "::error::the build has warnings"; exit 1; fi
       - name: Tests
