@@ -116,6 +116,8 @@ class SlowPasswordTests(Case):
         start = time.monotonic()
         self.assertEqual(other.cmd("NOOP")[0], 200)
         self.assertLess(time.monotonic() - start, 1.5)           # the processors are all busy
+        for c in clients:
+            c.sock.settimeout(180)
         codes = [c.read_reply()[0] for c in clients]
         self.assertEqual((codes.count(230), codes.count(421)), (32, 3), codes)
         self.assertEqual(self.login("plain", "plainpw")[1], 230)

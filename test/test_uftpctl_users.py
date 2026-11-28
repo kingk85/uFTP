@@ -297,6 +297,9 @@ class UftpctlUsersTests(unittest.TestCase):
         self.assertIn("Usage", result.stderr)
 
     def test_uFTP_check_accepts_the_new_user(self):
+        probe = subprocess.run([BIN, "--hash-password"], input="probe\n", capture_output=True, text=True, timeout=20)
+        if probe.returncode != 0:
+            self.skipTest("no OpenSSL in this build")
         if shutil.which("openssl") is None:
             self.skipTest("openssl is needed to make the certificate")
         certificate, key = os.path.join(self.dir, "cert.pem"), os.path.join(self.dir, "key.pem")

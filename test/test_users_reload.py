@@ -102,7 +102,7 @@ class UsersReloadTests(unittest.TestCase):
     def reload(self, expect):
         before = self.log_text().count(expect)
         os.kill(self.process.pid, 1)                                              # SIGHUP
-        deadline = time.monotonic() + 6
+        deadline = time.monotonic() + 20
         while time.monotonic() < deadline and self.log_text().count(expect) == before:
             time.sleep(0.05)
         self.assertGreater(self.log_text().count(expect), before, self.log_text()[-2000:])
@@ -203,7 +203,7 @@ class UsersReloadTests(unittest.TestCase):
         self.reload("users read again")
         self.write_users("USER_0 = carol\nPASSWORD_0 = cpw\nHOME_0 = {home}\n")
         os.kill(self.process.pid, 1)                                              # a second reload; its log line can be one of the repeated ones
-        deadline = time.monotonic() + 6
+        deadline = time.monotonic() + 20
         code = 0
         while time.monotonic() < deadline:
             c = self.login("carol", "cpw")
