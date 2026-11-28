@@ -1,0 +1,5 @@
+# Settings of uftp-auth-ldap
+uri = ldaps://ldap.example.com
+dn = uid=%s,ou=people,dc=example,dc=com
+home = /srv/ftp/%s
+readonly = 0

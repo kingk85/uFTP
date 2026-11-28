@@ -44,6 +44,16 @@
 #include <stddef.h>
 
 int logConfigure(const char* folder, int numberOfLogFiles);
+/* 1 if the server writes a log (files, syslog or stderr); 0 = silent: only FATAL lines (and crash reports) go to stderr */
+int logIsEnabled(void);
+/* Where else the lines go, and the file of the log of the transfers (call it before logConfigure). Returns -1 if the
+   facility name is not known. With no log files, syslog or stderr on make the lines go only there. */
+int logConfigureSinks(int syslogEnabled, const char *facilityName, int toStderr, const char *xferLogFile);
+/* 1 if XFERLOG_FILE is set */
+int logTransferLogEnabled(void);
+/* One line of the log of the transfers (xferlog of wu-ftpd): direction 'o' = sent to the client, 'i' = received */
+void logTransferRecord(const char *host, long long bytes, const char *ftpPath, char direction, const char *user,
+                       int complete, long long seconds);
 int logStartWriter(void);
 void logFlush(void);
 void logFlushRepeated(void);

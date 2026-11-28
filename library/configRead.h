@@ -31,17 +31,29 @@ extern "C" {
 
 #include "dynamicVectors.h"
 #include "dynamicMemory.h"
+#include "configPaths.h"
 #include "../ftpData.h"
-
-#define DEFAULT_CONFIGURATION_FILENAME      "/etc/uftpd.cfg"
-#define LOCAL_CONFIGURATION_FILENAME        "./uftpd.cfg"
     
 
 /*Public functions */
 void initFtpData(ftpDataType *ftpData);
-int searchUser(char *name, DYNV_VectorGenericDataType *usersVector);
+void configurationLogWarnings(void);
+const char *configurationNextWarning(void);         /* one after the other, NULL = no more */
+void configurationSetFile(const char *path);         /* NULL uses the default search paths */
 void configurationRead(ftpParameters_DataType *ftpParameters, DYNMEM_MemoryTable_DataType **memoryTable);
+/* SIGHUP: the users of the configuration file and of USERS_FILE are read again. 1 = in use; 0 = the users of before stay (message says why) */
+int configurationReloadUsers(ftpParameters_DataType *ftpParameters, char *message, size_t messageSize);
+/* A copy of the user, for the login: the vector can be replaced by a reload while the login goes on */
+int configurationCopyUser(ftpParameters_DataType *ftpParameters, const char *name, usersParameters_DataType *user);
+/* At the end of the server: the vectors replaced by a reload */
+void configurationFreeRetiredUsers(void);
 void applyConfiguration(ftpParameters_DataType *ftpParameters);
+/* ./uFTP --split-users [--config PATH] [--users-file PATH] [--apply]: the users of the configuration file go to a file of their own (USERS_FILE) */
+int splitUsersCommand(int argc, char **argv);
+/* "list,download,..." (as in PERMISSIONS_n) to the USER_PERMISSION_* mask; 1 = ok, 0 = a name that is not a permission (in badName) */
+/* The value of UMASK: octal, 000 to 077 (a comment can follow); -1 = not valid */
+int parseMaskValue(const char *value);
+int parsePermissionList(const char *text, unsigned int *mask, char *badName, size_t badSize);
 
 
 #ifdef __cplusplus

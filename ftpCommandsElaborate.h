@@ -35,6 +35,7 @@
 #define FTP_COMMAND_NOT_RECONIZED               0
 #define FTP_COMMAND_PROCESSED                   1
 #define FTP_COMMAND_PROCESSED_WRITE_ERROR       2
+#define FTP_COMMAND_DEFERRED                    3   /* running in a thread of its own (startSlowJob): the reply comes when it ends */
 
 
 #define FTP_CHMODE_COMMAND_RETURN_CODE_OK               1
@@ -103,6 +104,15 @@ int parseCommandAppe(ftpDataType * data, int socketId);
 int parseCommandCdup(ftpDataType * data, int socketId);
 int parseCommandDele(ftpDataType * data, int socketId);
 int parseCommandMdtm(ftpDataType * data, int socketId);
+int parseCommandMfmt(ftpDataType * data, int socketId);
+/* speed limits: the slice to move between two waits, and the wait (direction 0 download, 1 upload) */
+long long throttleSliceSize(long long limitKb);
+void throttleWait(ftpDataType *data, int socketId, int direction, long long limitKb, long long bytes);
+int parseCommandHash(ftpDataType * data, int socketId);
+int parseCommandXcrc(ftpDataType * data, int socketId);
+int parseCommandXmd5(ftpDataType * data, int socketId);
+int parseCommandXsha1(ftpDataType * data, int socketId);
+int parseCommandXsha256(ftpDataType * data, int socketId);
 int parseCommandOpts(ftpDataType * data, int socketId);
 int parseCommandRnfr(ftpDataType * data, int socketId);
 int parseCommandRnto(ftpDataType * data, int socketId);
@@ -112,6 +122,11 @@ int parseCommandEprt(ftpDataType *data, int socketId);
 /* bytes sent, -1 if the file can not be opened, RETR_TRANSFER_FAILED (errno set) if the
    data connection failed while sending */
 #define RETR_TRANSFER_FAILED    -2
+/* 1 if the logged in user has none of the permissions in `needed` (USER_PERMISSION_*, at least one is enough): the command is refused with
+   550 and written to the log, and *functionReturnCode is what the handler of the command returns. whatItDoes: "delete files and directories". */
+int replyIfNotPermitted(ftpDataType *data, int socketId, unsigned int needed, const char *command, const char *whatItDoes, int *functionReturnCode);
+/* The path of the user (from his home) of an absolute path of the server; 1 if it is inside the home. */
+int absoluteToFtpPath(const char *absolutePath, loginDataType *login, char *ftpPath, size_t ftpPathSize);
 long long int writeRetrFile(ftpDataType * data, int theSocketId, long long int startFrom, FILE *retrFP);
 char *getFtpCommandArg(char * theCommand, char *theCommandString, int skipArgs);
 int getFtpCommandArgWithOptions(char * theCommand, char *theCommandString, ftpCommandDataType *ftpCommand, DYNMEM_MemoryTable_DataType **memoryTable);

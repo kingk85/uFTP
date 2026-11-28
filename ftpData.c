@@ -37,6 +37,7 @@
 #include "ftpServer.h"
 #include "ftpCommandsElaborate.h"
 #include "ftpData.h"
+#include "library/serverHelpers.h"
 
 #include "library/configRead.h"
 #include "library/fileManagement.h"
@@ -334,6 +335,9 @@ void cleanDynamicStringDataType(dynamicStringDataType *dynamicString, int init, 
 void cleanLoginData(loginDataType *loginData, int init, DYNMEM_MemoryTable_DataType **memoryTable)
 {
     loginData->userLoggedIn = 0;
+    loginData->fileMask = -1;
+    loginData->speedDownloadKb = 0;
+    loginData->speedUploadKb = 0;
     cleanDynamicStringDataType(&loginData->homePath, init, memoryTable);
     cleanDynamicStringDataType(&loginData->ftpPath, init, memoryTable);
     cleanDynamicStringDataType(&loginData->name, init, memoryTable);
@@ -551,25 +555,23 @@ void appendToDynamicStringDataType(dynamicStringDataType *dynamicString, char *t
     dynamicString->textLen = theNewSize;
 }
 
-void setRandomicPort(ftpDataType *data, int socketPosition)
+int setRandomicPort(ftpDataType *data, int socketPosition)
 {
-    unsigned short int randomicPort;
-    int maxAttempts = data->ftpParameters.connectionPortMax - data->ftpParameters.connectionPortMin +1;
-    int attempt = 0;
-    int conflict;
+    int firstPort = data->ftpParameters.connectionPortMin;
+    int portCount = data->ftpParameters.connectionPortMax - firstPort + 1;
+    int startOffset = rand() % portCount;
 
-    while (attempt++ < maxAttempts)
+    // Start at a random offset, then check every port exactly once if needed.
+    for (int attempt = 0; attempt < portCount; ++attempt)
     {
-        // Generate a random port in range
-        randomicPort = data->ftpParameters.connectionPortMin + 
-                       (rand() % (data->ftpParameters.connectionPortMax - data->ftpParameters.connectionPortMin + 1));
+        int port = firstPort + (startOffset + attempt) % portCount;
 
         // Check against other clients
-        conflict = 0;
+        int conflict = 0;
         for (int i = 0; i < data->ftpParameters.maxClients; ++i)
         {
             if (i != socketPosition && 
-                data->clients[i].workerData.connectionPort == randomicPort)
+                data->clients[i].workerData.connectionPort == port)
             {
                 conflict = 1;
                 break;
@@ -580,36 +582,37 @@ void setRandomicPort(ftpDataType *data, int socketPosition)
             continue;
 
         // Check if port is in use on the system
-        if (!isPortInUse(randomicPort))
+        if (!isPortInUse(port))
         {
-            data->clients[socketPosition].workerData.connectionPort = randomicPort;
+            data->clients[socketPosition].workerData.connectionPort = port;
             my_printf("\n data->clients[%d].workerData.connectionPort = %d", 
-                      socketPosition, randomicPort);
-            return;
+                      socketPosition, port);
+            return 1;
         }
     }
 
     // If we’re here, we failed to find a port
     LOG_ERROR("Failed to find available random port");
     data->clients[socketPosition].workerData.connectionPort = 0;
+    return 0;
 }
 
-/* The same rule as checkUserFilePermissions(): root, the owner and the group have read and write
-   (the execute bit is not looked at), anybody else the "other" bits */
+/* The same rule as checkUserFilePermissions(): root and the owner have read and write (the execute bit
+   is not looked at), who has the group of the file the group bits, anybody else the "other" bits */
 static void mlsxRights(const struct stat *info, int uid, int gid, int *canRead, int *canWrite)
 {
-    if (uid == 0 || gid == 0 || info->st_uid == (uid_t)uid || info->st_gid == (gid_t)gid)
+    if (uid == 0 || info->st_uid == (uid_t)uid)
     {
         *canRead = 1;
         *canWrite = 1;
         return;
     }
 
-    *canRead = (info->st_mode & S_IROTH) != 0;
-    *canWrite = (info->st_mode & S_IWOTH) != 0;
+    *canRead = (info->st_mode & (info->st_gid == (gid_t)gid ? S_IRGRP : S_IROTH)) != 0;
+    *canWrite = (info->st_mode & (info->st_gid == (gid_t)gid ? S_IWGRP : S_IWOTH)) != 0;
 }
 
-int FTP_FormatMlsxFacts(char *out, size_t outSize, const struct stat *info, int facts, int uid, int gid)
+int FTP_FormatMlsxFacts(char *out, size_t outSize, const struct stat *info, int facts, int uid, int gid, int canWriteParent)
 {
     int isDirectory = S_ISDIR(info->st_mode);
     int canRead, canWrite;
@@ -657,12 +660,14 @@ int FTP_FormatMlsxFacts(char *out, size_t outSize, const struct stat *info, int 
         if (isDirectory)
         {
             if (canRead) { perm[n++] = 'e'; perm[n++] = 'l'; }
-            if (canWrite) { perm[n++] = 'c'; perm[n++] = 'm'; perm[n++] = 'p'; perm[n++] = 'd'; perm[n++] = 'f'; }
+            if (canWrite) { perm[n++] = 'c'; perm[n++] = 'm'; perm[n++] = 'p'; }
+            if (canWrite && canWriteParent) { perm[n++] = 'd'; perm[n++] = 'f'; }
         }
         else
         {
             if (canRead) perm[n++] = 'r';
-            if (canWrite) { perm[n++] = 'a'; perm[n++] = 'w'; perm[n++] = 'd'; perm[n++] = 'f'; }
+            if (canWrite) { perm[n++] = 'a'; perm[n++] = 'w'; }
+            if (canWrite && canWriteParent) { perm[n++] = 'd'; perm[n++] = 'f'; }   /* DELE and RNFR change the directory too */
         }
 
         perm[n] = '\0';
@@ -700,6 +705,8 @@ int FTP_WriteMlsdToSocket(ftpDataType *ftpData, int clientId, char *thePath, int
 
     FILE_GetDirectoryInodeList(thePath, &fileList, &fileAndFoldersCount, 0, "A", 0, memoryTable);
     *filesNumber = 0;
+    int canWriteDirectory = (checkUserFilePermissions(thePath, ftpData->clients[clientId].login.ownerShip.uid,
+                                                      ftpData->clients[clientId].login.ownerShip.gid) & FILE_PERMISSION_W) == FILE_PERMISSION_W;
 
     for (i = 0; i < fileAndFoldersCount; i++)
     {
@@ -712,7 +719,7 @@ int FTP_WriteMlsdToSocket(ftpDataType *ftpData, int clientId, char *thePath, int
         {
             length = FTP_FormatMlsxFacts(line, sizeof(line) - 1, &info, facts, 
                                          ftpData->clients[clientId].login.ownerShip.uid,
-                                         ftpData->clients[clientId].login.ownerShip.gid);
+                                         ftpData->clients[clientId].login.ownerShip.gid, canWriteDirectory);
             if (length > 0 && length + (int)strlen(name) + 3 < (int)sizeof(line))
             {
                 (*filesNumber)++;
@@ -790,11 +797,16 @@ int writeListDataInfoToSocket(ftpDataType *ftpData, int clientId, char *thePath,
         int fileStatOk = (stat(fileList[i], &fileStat) == 0);
         int linkStatOk = (lstat(fileList[i], &linkStat) == 0);
 
-        if (fileStatOk && S_ISDIR(fileStat.st_mode))
+        if (linkStatOk && S_ISLNK(linkStat.st_mode))
+        {
+            /* A valid link's stat() describes its target. Classify and display the link itself. */
+            data.isLink = 1;
+            data.fileSize = (long long int)linkStat.st_size;
+        }
+        else if (fileStatOk && S_ISDIR(fileStat.st_mode))
         {
             data.isDirectory = 1;
             data.isFile = 0;
-            data.isLink = 0;
             data.fileSize = 4096;
             data.numberOfSubDirectories = FILE_GetDirectoryInodeCount(fileList[i]);
         }
@@ -802,15 +814,8 @@ int writeListDataInfoToSocket(ftpDataType *ftpData, int clientId, char *thePath,
         {
             data.isDirectory = 0;
             data.isFile = 1;
-            data.isLink = 0;
             data.numberOfSubDirectories = 1; /* to Do*/
             data.fileSize = (long long int)fileStat.st_size;
-        }
-        else if (linkStatOk && S_ISLNK(linkStat.st_mode))
-        {
-            //List broken links
-            data.isLink = 1;
-            my_printf("\n%s **************************** neither a file or dir is link", fileList[i]);
         }
         else
         {
@@ -823,12 +828,14 @@ int writeListDataInfoToSocket(ftpDataType *ftpData, int clientId, char *thePath,
             continue;
         }
 
-        data.owner = fileStatOk ? FILE_GetOwnerFromId(fileStat.st_uid, memoryTable) : NULL;
-        data.groupOwner = fileStatOk ? FILE_GetGroupOwnerFromId(fileStat.st_gid, memoryTable) : NULL;
+        const struct stat *listingStat = data.isLink ? &linkStat : &fileStat;
+        int listingStatOk = data.isLink ? linkStatOk : fileStatOk;
+        data.owner = listingStatOk ? FILE_GetOwnerFromId(listingStat->st_uid, memoryTable) : NULL;
+        data.groupOwner = listingStatOk ? FILE_GetGroupOwnerFromId(listingStat->st_gid, memoryTable) : NULL;
         data.fileNameWithPath = fileList[i];
         data.fileNameNoPath = FILE_GetFilenameFromPath(fileList[i]);
-        data.inodePermissionString = FILE_GetListPermissionsStringFromStat(&fileStat, fileStatOk, &linkStat, linkStatOk, memoryTable);
-        data.lastModifiedData = fileStatOk ? FILE_ConvertModifiedTime(fileStat.st_mtime) : 0;
+        data.inodePermissionString = FILE_GetListPermissionsStringFromStat(listingStat, listingStatOk, &linkStat, linkStatOk, memoryTable);
+        data.lastModifiedData = listingStatOk ? FILE_ConvertModifiedTime(listingStat->st_mtime) : 0;
 
         if (strlen(data.fileNameNoPath) > 0)
         {
@@ -978,28 +985,6 @@ int writeListDataInfoToSocket(ftpDataType *ftpData, int clientId, char *thePath,
         return 1;
     }
 
-int searchInLoginFailsVector(void * loginFailsVector, void *element)
-{
-    int i = 0;
-    //my_printf("((DYNV_VectorGenericDataType *)loginFailsVector)->Size = %d", ((DYNV_VectorGenericDataType *)loginFailsVector)->Size);
-
-    for (i = 0; i < ((DYNV_VectorGenericDataType *)loginFailsVector)->Size; i++)
-    {
-        if (strcmp( ((loginFailsDataType *) element)->ipAddress, (((loginFailsDataType *) ((DYNV_VectorGenericDataType *)loginFailsVector)->Data[i])->ipAddress)) == 0)
-        {
-            //my_printf("\n\n***IP address found: %s in %d", ((loginFailsDataType *) element)->ipAddress, i);
-            return i;
-        }
-    }
-
-    return -1;
-}
-
-void deleteLoginFailsData(void *element)
-{
-    ; //NOP
-}
-
 void deleteListDataInfoVector(DYNV_VectorGenericDataType *theVector)
 {
     for (int i = 0; i < theVector->Size; i++)
@@ -1033,6 +1018,48 @@ void deleteListDataInfoVector(DYNV_VectorGenericDataType *theVector)
     }
 }
 
+/* The text buffers of a connection (the one of the control channel and the command of the client, and the three of its data worker) are one block of
+   about 20 KB, made when the connection is accepted and freed when it ends. Before they were arrays inside every slot, so a server with a high
+   MAXIMUM_ALLOWED_FTP_CONNECTION reserved them all at start (the part of the slot that was not used, nearly all). 0 = ok, -1 = no memory.
+   The block is zeroed: the buffers start empty. */
+int clientBuffersAllocate(ftpDataType *data, int clientId)
+{
+    const size_t bufferSize = CLIENT_BUFFER_STRING_SIZE + 1;
+    const size_t addressSize = CLIENT_BUFFER_STRING_SIZE;
+    const size_t commandSize = CLIENT_COMMAND_STRING_SIZE + 1;
+    clientDataType *client = &data->clients[clientId];
+    char *block;
+
+    if (client->buffersBlock != NULL)
+        return 0;
+
+    block = (char *)calloc(1, 2 * bufferSize + addressSize + 2 * commandSize);
+    if (block == NULL)
+        return -1;
+
+    client->buffersBlock = block;
+    client->buffer = block;
+    client->theCommandReceived = block + bufferSize;
+    client->workerData.buffer = block + bufferSize + commandSize;
+    client->workerData.activeIpAddress = block + 2 * bufferSize + commandSize;
+    client->workerData.theCommandReceived = block + 2 * bufferSize + commandSize + addressSize;
+    return 0;
+}
+
+/* Only when nothing uses them any more: the worker of the connection has been joined (handleThreadReuse). */
+void clientBuffersFree(ftpDataType *data, int clientId)
+{
+    clientDataType *client = &data->clients[clientId];
+
+    free(client->buffersBlock);
+    client->buffersBlock = NULL;
+    client->buffer = NULL;
+    client->theCommandReceived = NULL;
+    client->workerData.buffer = NULL;
+    client->workerData.activeIpAddress = NULL;
+    client->workerData.theCommandReceived = NULL;
+}
+
 void resetWorkerData(ftpDataType *data, int clientId, int isInitialization)
 {
 	  my_printf("\nReset of worker id: %d", clientId);
@@ -1053,9 +1080,13 @@ void resetWorkerData(ftpDataType *data, int clientId, int isInitialization)
       data->clients[clientId].workerData.activeIpAddressIndex = 0;
       data->clients[clientId].workerData.commandProcessed = 0;
 
-      memset(data->clients[clientId].workerData.buffer, 0, CLIENT_BUFFER_STRING_SIZE+1);
-      memset(data->clients[clientId].workerData.activeIpAddress, 0, CLIENT_BUFFER_STRING_SIZE);
-      memset(data->clients[clientId].workerData.theCommandReceived, 0, CLIENT_BUFFER_STRING_SIZE+1);
+      /* NULL while the slot is not used (the block is made when the connection is accepted) */
+      if (data->clients[clientId].workerData.buffer != NULL)
+      {
+          memset(data->clients[clientId].workerData.buffer, 0, CLIENT_BUFFER_STRING_SIZE+1);
+          memset(data->clients[clientId].workerData.activeIpAddress, 0, CLIENT_BUFFER_STRING_SIZE);
+          memset(data->clients[clientId].workerData.theCommandReceived, 0, CLIENT_BUFFER_STRING_SIZE+1);
+      }
       memset(data->clients[clientId].workerData.theCommandResponse, 0, STRING_SZ_SMALL+1);
 
       cleanDynamicStringDataType(&data->clients[clientId].workerData.ftpCommand.commandArgs, isInitialization, &data->clients[clientId].workerData.memoryTable);
@@ -1108,16 +1139,9 @@ void resetWorkerData(ftpDataType *data, int clientId, int isInitialization)
     }
 
     #ifdef OPENSSL_ENABLED
-    data->clients[clientId].workerData.serverSsl = SSL_new(data->serverCtx);
-    #if OPENSSL_VERSION_NUMBER >= 0x10101000L
-    /* No TLS 1.3 session ticket on the data connection. A client that uploads starts to send
-       the file right after its Finished; over a link with some latency the ticket of the
-       server crosses with the data and GnuTLS clients (lftp, FileZilla) answer with a reset:
-       426 and a file cut after the first TLS record. The control connection still sends the
-       tickets, which are what a client resumes. */
-    if (data->clients[clientId].workerData.serverSsl != NULL)
-        SSL_set_num_tickets(data->clients[clientId].workerData.serverSsl, 0);
-    #endif
+    /* The TLS object of the data connection is made when the data connection needs it (acceptSSLConnection), not here: an
+       object for every slot, made at start and again after every transfer, took about 8 KB of memory for each of them. */
+    data->clients[clientId].workerData.serverSsl = NULL;
     #endif
 }
 
@@ -1181,26 +1205,62 @@ void resetClientData(ftpDataType *data, int clientId, int isInitialization)
     data->clients[clientId].socketEventReady = 0;
     data->clients[clientId].bufferIndex = 0;
     data->clients[clientId].commandIndex = 0;
+    data->clients[clientId].discardLine = 0;
+    data->clients[clientId].waitingForWorker = 0;
+    data->clients[clientId].resumedCommand = 0;
     data->clients[clientId].telnetState = 0;
     data->clients[clientId].closeTheClient = 0;
     data->clients[clientId].closeReason = NULL;
     data->clients[clientId].accessLogged = 0;
     memset(data->clients[clientId].logUserName, 0, sizeof(data->clients[clientId].logUserName));
     data->clients[clientId].dataReplyPending = 0;
+    data->clients[clientId].transferReplyPending = 0;
     data->clients[clientId].sockaddr_in_size = sizeof(struct sockaddr_in);
     data->clients[clientId].sockaddr_in_server_size = sizeof(struct sockaddr_in);
     data->clients[clientId].pbszIsSet = 0;
     data->clients[clientId].epsvAllUsed = 0;
     data->clients[clientId].controlChannelCleared = 0;
     data->clients[clientId].mlstFacts = MLST_FACTS_ALL;
+    data->clients[clientId].hashAlgorithm = 4; /* CHECKSUM_SHA256 */
+    data->clients[clientId].pamStage = 0;
+    data->clients[clientId].passwordStage = 0;
+    data->clients[clientId].passwordResult = 0;
+    data->clients[clientId].passwordHash = NULL;
+    data->clients[clientId].hookStage = 0;
+    data->clients[clientId].pamResult = 0;
     data->clients[clientId].recordStructure = 0;
     data->clients[clientId].cccShutdownPending = CCC_SHUTDOWN_DONE;
     
     memset(&data->clients[clientId].client_sockaddr_in, 0, data->clients[clientId].sockaddr_in_size);
     memset(&data->clients[clientId].server_sockaddr_in, 0, data->clients[clientId].sockaddr_in_server_size);
     memset(data->clients[clientId].clientIpAddress, 0, sizeof(data->clients[clientId].clientIpAddress));
-    memset(data->clients[clientId].buffer, 0, CLIENT_BUFFER_STRING_SIZE+1);
-    memset(data->clients[clientId].theCommandReceived, 0, CLIENT_COMMAND_STRING_SIZE+1);
+    if (isInitialization == 1)
+    {
+        data->clients[clientId].jobRunning = 0;
+        data->clients[clientId].jobFinished = 0;
+        data->clients[clientId].jobArgument = NULL;
+        data->clients[clientId].hookReply = NULL;
+        data->clients[clientId].pendingInput = NULL;
+        data->clients[clientId].pendingInputLength = 0;
+        /* the pointers of the slot are not set yet: no block */
+        data->clients[clientId].buffersBlock = NULL;
+        data->clients[clientId].buffer = NULL;
+        data->clients[clientId].theCommandReceived = NULL;
+        data->clients[clientId].workerData.buffer = NULL;
+        data->clients[clientId].workerData.activeIpAddress = NULL;
+        data->clients[clientId].workerData.theCommandReceived = NULL;
+    }
+    else
+    {
+        /* the worker has been stopped and joined at the start of this function */
+        joinSlowJob(data, clientId);
+        free(data->clients[clientId].hookReply);
+        data->clients[clientId].hookReply = NULL;
+        free(data->clients[clientId].pendingInput);
+        data->clients[clientId].pendingInput = NULL;
+        data->clients[clientId].pendingInputLength = 0;
+        clientBuffersFree(data, clientId);
+    }
     cleanLoginData(&data->clients[clientId].login, isInitialization, &data->clients[clientId].memoryTable);
     
     //Rename from and to data init
@@ -1220,7 +1280,8 @@ void resetClientData(ftpDataType *data, int clientId, int isInitialization)
     data->clients[clientId].lastActivityTimeStamp = 0;
 
 	#ifdef OPENSSL_ENABLED
-	data->clients[clientId].ssl = SSL_new(data->serverCtx);
+	/* made by AUTH TLS (a fresh object for every AUTH), see parseCommandAuth: until then the slot has none */
+	data->clients[clientId].ssl = NULL;
 	#endif
 
 	//my_printf("\nclient memory table :%lld", data->clients[clientId].memoryTable);
@@ -1229,8 +1290,9 @@ void resetClientData(ftpDataType *data, int clientId, int isInitialization)
 int compareStringCaseInsensitive(char * stringIn, char * stringRef, int stringLenght)
 {
     int i = 0;
-    char *alfaLowerCase = "qwertyuiopasdfghjklzxcvbnm .";
-    char *alfaUpperCase = "QWERTYUIOPASDFGHJKLZXCVBNM .";
+    /* the digits are part of the names XMD5, XSHA1 and XSHA256: before them such a command was never recognised */
+    char *alfaLowerCase = "qwertyuiopasdfghjklzxcvbnm .0123456789";
+    char *alfaUpperCase = "QWERTYUIOPASDFGHJKLZXCVBNM .0123456789";
 
     int stringInIndex;
     int stringRefIndex;

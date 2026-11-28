@@ -1,0 +1,59 @@
+# uFTP as a service, without root.
+# Install: see README.md in this folder. The sandbox options below are the ones of systemd, not of uFTP: if the server does not
+# start or a command fails, look at "journalctl -u uftp" and relax the option it names.
+[Unit]
+Description=uFTP server (FTP and FTPS), as the unprivileged user "uftp"
+Documentation=https://www.uftpserver.com/docs/systemd/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=uftp
+Group=uftp
+
+# uFTP reads ./uftpd.cfg first: the configuration lives in /etc/uftp/uftpd.cfg (readable by the group "uftp", not by everybody).
+WorkingDirectory=/etc/uftp
+ExecStart=/usr/local/sbin/uFTP
+Restart=on-failure
+# systemctl stop: uFTP lets the transfers in progress end (SHUTDOWN_GRACE_SECONDS, 30 s by default); this must be longer
+TimeoutStopSec=60
+RestartSec=2
+# Many connections need many descriptors.
+LimitNOFILE=65536
+
+# Port 21 is a privileged port: this is the only privilege the service keeps.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+
+# ProtectSystem=strict makes the disk read-only except ReadWritePaths, LogsDirectory, RuntimeDirectory and PrivateTmp.
+# Add every folder that SITE RUN jobs write to (including mktemp/output folders) to ReadWritePaths too, and the home of an FTP user that publishes a site. ProtectSystem=strict
+# applies even when running as root. Files under /home need "ProtectHome=read-only" (or no ProtectHome line).
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/ftp
+LogsDirectory=uftp
+# For CONTROL_SOCKET = /run/uftp/control.sock
+RuntimeDirectory=uftp
+RuntimeDirectoryMode=0750
+PrivateTmp=yes
+PrivateDevices=yes
+
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+# SIGHUP reads the TLS certificate and its key again, and the users (the configuration file and USERS_FILE); the rest of the configuration needs "systemctl restart uftp".
+ExecReload=/bin/kill -HUP $MAINPID
+
+[Install]
+WantedBy=multi-user.target

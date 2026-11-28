@@ -61,6 +61,10 @@
     int  FILE_IsFile(const char *theFileName, int checkExist);
     int  FILE_IsDirectory (char *directory_path, int checkExist);
     int  FILE_IsLink (char *directory_path);
+    /* The permissions of what is made are 0666 and 0777 without the bits of the mask, whatever the umask of the process (which is of every thread).
+       mask -1: as open() and mkdir() do. FILE_CreateWithMask: NULL if the file is there already, or the mask is not set. */
+    FILE *FILE_CreateWithMask(const char *path, int mask, const char *mode);
+    int FILE_MakeDirectory(const char *path, int mask);
     void FILE_GetDirectoryInodeList(char * DirectoryInodeName, char *** InodeList, int * filesandfolders, int recursive, char* commandOps, int checkIfInodeExist, DYNMEM_MemoryTable_DataType ** memoryTable);
     int  FILE_GetDirectoryInodeCount(char * DirectoryInodeName);
     int  FILE_GetStringFromFile(char * filename, char **file_content, DYNMEM_MemoryTable_DataType ** memoryTable);

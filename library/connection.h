@@ -36,7 +36,7 @@ extern "C" {
 #endif
 
 int createSocket(ftpDataType * ftpData);
-int createPassiveSocket(int port);
+int createPassiveSocket(int port, volatile int *descriptorSlot);
 int ipAddressToBinary(const char *theAddress, struct in6_addr *binary);
 int isSameIpAddress(const char *firstAddress, const char *secondAddress);
 int isPeerFromAddress(const struct sockaddr *peer, const char *theAddress);
@@ -64,6 +64,11 @@ void logClientf(ftpDataType *ftpData, int clientId, int isAccessRecord, const ch
 /* Close the client at the next loop, saying why in the log (the first reason given wins) */
 void markClientForClosing(ftpDataType *ftpData, int clientId, const char *reason);
 void setCloseReason(ftpDataType *ftpData, int clientId, const char *reason);
+/* Orderly stop: the listening socket is closed, nobody connects any more (the backlog is refused) */
+void stopAcceptingConnections(ftpDataType *ftpData);
+/* A client with a slow command in its own thread is not watched until the command ends (its input waits, the loop must not spin on it) */
+void fdPause(ftpDataType *ftpData, int index);
+void fdResume(ftpDataType *ftpData, int index);
 #ifdef OPENSSL_ENABLED
 /* Log why the TLS handshake of the control connection failed (OpenSSL error queue or
    system error) */
@@ -86,6 +91,7 @@ void fdAdd(ftpDataType * ftpData, int index);
 void checkClientConnectionTimeout(ftpDataType * ftpData);
 void flushLoginWrongTriesData(ftpDataType * ftpData);
 void closeSocket(ftpDataType * ftpData, int processingSocket);
+int closeClientIfPossible(ftpDataType * ftpData, int processingSocket);
 void closeClient(ftpDataType * ftpData, int processingSocket);
 int waitForClientEvents(ftpDataType * ftpData);
 int isClientConnected(ftpDataType * ftpData, int cliendId);

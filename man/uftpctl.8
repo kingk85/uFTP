@@ -1,0 +1,121 @@
+.TH UFTPCTL 8 "2026-11-26" "uFTP 4.4" "System administration"
+.SH NAME
+uftpctl \- look at a uFTP server that is running, close connections, and add or change FTP users
+.SH SYNOPSIS
+.B uftpctl
+.RB [ \-\-socket
+.IR PATH " | "
+.B \-\-config
+.IR FILE ]
+.I COMMAND
+.br
+.B uftpctl
+.RB [ \-\-config
+.IR FILE ]
+.RB [ \-\-file
+.IR PATH ]
+.RB [ \-\-iterations
+.IR N ]
+.B adduser
+.br
+.B uftpctl
+.RB [ \-\-config
+.IR FILE ]
+.RB [ \-\-file
+.IR PATH ]
+.RB [ \-\-iterations
+.IR N ]
+.B passwd
+.RI [ NAME ]
+.SH DESCRIPTION
+.B uftpctl
+talks to the server over the local socket of the option
+.B CONTROL_SOCKET
+of
+.BR uftpd.cfg (5),
+which is off by default. Only root and the user of the server are listened to.
+.PP
+.B adduser
+and
+.B passwd
+do not talk to the server: they change the configuration. The new user is written to
+.B USERS_FILE
+when the configuration has one, otherwise to the configuration file itself;
+.B \-\-file
+chooses the file. The password is asked on the terminal (never on the command line, where the other users would see it),
+twice, and saved as a PBKDF2\-SHA256 hash: this needs a build of
+.B uftpctl
+with OpenSSL. The number of iterations is 100,000, or the one of
+.BR \-\-iterations . The home directory is not made: the command says so when it does not exist. The file keeps its mode and its
+owner, and the text of before is saved as
+.IR FILE .bak
+(or
+.IR FILE .bak.1
+and so on when those names are taken). The server reads the new file at the next start or
+.BR SIGHUP .
+.SH COMMANDS
+.TP
+.B status
+Version, process, connections, transfers, end of the certificate.
+.TP
+.B who
+The connections: number, user, address, TLS, seconds since it was opened, seconds of inactivity, what it is doing.
+.TP
+.BI kick " ID"
+Close a connection; the number is the one of
+.BR who ,
+and is never used again while the server runs.
+.TP
+.BI kick\-user " NAME"
+Close the connections of a user.
+.TP
+.B reload
+Read the TLS certificate and the users again, like
+.BR SIGHUP .
+.TP
+.B adduser
+Ask for the name, the password, the home and the options of a new FTP user, and add it to the configuration. An answer that is
+left empty keeps the default or does not set the option: owner user and group,
+.B PERMISSIONS_n
+(all),
+.B READ_ONLY_n
+(false), allowed and denied addresses, the limits of connections and speed, and
+.BR UMASK_n .
+.TP
+.BI passwd " [NAME]"
+Ask for the new password of an FTP user and change only its
+.BR PASSWORD_n .
+.SH OPTIONS
+.TP
+.BI \-\-socket " PATH"
+The socket.
+.TP
+.BI \-\-config " FILE"
+Take
+.B CONTROL_SOCKET
+from this file, and not from
+.I ./uftpd.cfg
+or
+.IR /etc/uftp/uftpd.cfg .
+.TP
+.BI \-\-file " PATH"
+For
+.B adduser
+and
+.BR passwd :
+the file to change, instead of
+.B USERS_FILE
+or the configuration file. The file must exist.
+.TP
+.BI \-\-iterations " N"
+For
+.B adduser
+and
+.BR passwd :
+how many times the password is hashed, from 1 to 10,000,000 (the default is 600,000). A higher number makes every guess slower.
+The count is written in the hash, so every user can have its own.
+.SH EXIT STATUS
+0 when the command worked, 1 when the server refused it, does not answer or the configuration can not be changed, 2 for a wrong use.
+.SH SEE ALSO
+.BR uFTP (8),
+.BR uftpd.cfg (5)

@@ -1,0 +1,3 @@
+# Settings of uftp-auth-postgres (keep it 0600)
+service = uftp
+command = /usr/bin/psql

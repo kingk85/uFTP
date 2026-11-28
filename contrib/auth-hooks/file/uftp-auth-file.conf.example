@@ -1,0 +1,2 @@
+# Settings of uftp-auth-file (copy next to the script as uftp-auth-file.conf, or as uftp-auth.conf if you installed it under that name)
+users_file = /etc/uftp/hook-users

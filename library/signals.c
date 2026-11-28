@@ -23,8 +23,10 @@
  */
 
 
+#include <errno.h>
 #include <stdio.h>
 #include <signal.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -58,8 +60,12 @@ static const char *signalName(int sig)
    async-signal-safe calls (no stdio, no malloc, no localtime). */
 static void writeSignalLine(const char *what, int sig, int withBacktrace)
 {
-    (void)withBacktrace;
     char line[256];
+
+    /* log off: a stop is not reported (only a crash, withBacktrace, which says why the process died) */
+    if (!withBacktrace && !logIsEnabled())
+        return;
+
     size_t used = logSignalSafePrefix(line, sizeof(line));
 
     used = logSignalSafeAppend(line, used, sizeof(line), what);
@@ -101,12 +107,48 @@ static void onUftpCrash(int sig)
     raise(sig);
 }
 
-/* SIGTERM (systemd, kill): logged, then the default action as before */
+_Atomic int uftpShutdownRequested = 0;
+volatile int uftpShutdownGraceSeconds = 0;
+volatile pid_t uftpSupervisedChild = 0;
+
+/* The supervisor (RESPAWN_PROCESS) only passes the request on: the server it started stops in order and tells the supervisor not to restart it.
+   SIGUSR1 and not SIGTERM, because a service manager sends SIGTERM to both processes and the second SIGTERM would stop the server at once. */
+static int passTheStopToTheServer(int sig)
+{
+    pid_t child = uftpSupervisedChild;
+
+    if (child <= 0)
+        return 0;
+
+    writeSignalLine(LOG_INFO_PREFIX "uFTP supervisor: stop requested by ", sig, 0);
+    uftpShutdownRequested = 1;
+    kill(child, SIGUSR1);
+    return 1;
+}
+
+/* SIGTERM (systemd, kill): the first time an orderly stop (see signals.h), if SHUTDOWN_GRACE_SECONDS is not 0; logged, then the default action as before otherwise */
 static void onUftpTerminate(int sig)
 {
+    if (passTheStopToTheServer(sig))
+        return;
+
+    if (uftpShutdownGraceSeconds > 0 && uftpShutdownRequested == 0)
+    {
+        writeSignalLine(LOG_INFO_PREFIX "uFTP stop requested by ", sig, 0);
+        uftpShutdownRequested = 1;
+        return;
+    }
+
     writeSignalLine(LOG_INFO_PREFIX "uFTP stopped by ", sig, 0);
     signal(sig, SIG_DFL);
     raise(sig);
+}
+
+/* SIGUSR1: the supervisor asks for the orderly stop; it only sets the flag, whatever the grace is (the control loop does not wait if it is 0) */
+static void onUftpStopRequest(int sig)
+{
+    (void)sig;
+    uftpShutdownRequested = 1;
 }
 
 /* SIGINT (Ctrl-C, kill -INT). It used to call my_printf(), deallocateMemory() and exit() here: none is
@@ -115,8 +157,53 @@ static void onUftpTerminate(int sig)
    at once with the exit status 0 it always had; the system gives the memory back. */
 void onUftpClose(int sig)
 {
+    if (passTheStopToTheServer(sig))
+        return;
+
+    if (uftpShutdownGraceSeconds > 0 && uftpShutdownRequested == 0)
+    {
+        writeSignalLine(LOG_INFO_PREFIX "uFTP stop requested by ", sig, 0);
+        uftpShutdownRequested = 1;
+        return;
+    }
+
     writeSignalLine(LOG_INFO_PREFIX "uFTP stopped by ", sig, 0);
     _exit(0);
+}
+
+_Atomic int uftpReloadRequested = 0;
+
+static void onUftpReload(int sig)
+{
+    int savedErrno = errno;
+    pid_t child = uftpSupervisedChild;
+
+    uftpReloadRequested = 1;
+    if (child > 0)
+        kill(child, sig);
+    errno = savedErrno;
+}
+
+void signalBlockReloadInThisThread(void)
+{
+    sigset_t set;
+
+    sigemptyset(&set);
+    sigaddset(&set, SIGHUP);
+    pthread_sigmask(SIG_BLOCK, &set, NULL);
+}
+
+void signalReloadInstall(void)
+{
+    struct sigaction action;
+
+    /* not signal(): it sets SA_RESTART, so the wait of the control loop (epoll/poll, up to 10 s) went on and the reload of a SIGHUP
+       ran only at the next client event. With no SA_RESTART the wait ends and the control loop reads the users at once. */
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = onUftpReload;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    sigaction(SIGHUP, &action, NULL);
 }
 
 void signalHandlerInstall(void)
@@ -146,6 +233,8 @@ void signalHandlerInstall(void)
 
     signal(SIGTERM,onUftpTerminate);
     signal(SIGINT,onUftpClose);	
+    signal(SIGUSR1,onUftpStopRequest);
+    signalReloadInstall();
     signal(SIGUSR2,SIG_IGN);	
     signal(SIGPIPE,SIG_IGN);
     signal(SIGALRM,SIG_IGN);

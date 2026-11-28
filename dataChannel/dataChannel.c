@@ -25,6 +25,7 @@
 
 #include <poll.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -36,8 +37,10 @@
 #include <pthread.h>
 #include <netdb.h>
 #include <errno.h>
+#include <limits.h>
 
 /* FTP LIBS */
+#include "../library/health.h"
 #include "library/fileManagement.h"
 #include "library/configRead.h"
 #include "library/signals.h"
@@ -56,8 +59,60 @@
 
 static int acceptConnection(cleanUpWorkerArgs *args);
 static int processStorAppe(cleanUpWorkerArgs *args);
+
+/* One line of the log of the transfers (XFERLOG_FILE): direction 'i' = received, 'o' = sent. complete = 0: the transfer failed
+   after `bytes`. The path is the one the user sees. */
+static void recordTransfer(ftpDataType *ftpData, int theSocketId, const char *absolutePath, long long int bytes, char direction, int complete)
+{
+    char ftpPath[PATH_MAX + 2];
+    time_t startedAt = ftpData->clients[theSocketId].workerData.transferStartedAt;
+
+    ftpData->clients[theSocketId].workerData.transferRecorded = 1;
+    healthCountTransfer(direction == 'i', complete, bytes);
+
+    if (logTransferLogEnabled() == 0)
+        return;
+
+    if (absolutePath == NULL || absoluteToFtpPath(absolutePath, &ftpData->clients[theSocketId].login, ftpPath, sizeof(ftpPath)) != 1)
+        snprintf(ftpPath, sizeof(ftpPath), "%s", absolutePath != NULL ? absolutePath : "*");
+
+    logTransferRecord(ftpData->clients[theSocketId].clientIpAddress, bytes, ftpPath, direction,
+                      ftpData->clients[theSocketId].login.name.text, complete,
+                      startedAt != 0 ? (long long int)(time(NULL) - startedAt) : 0);
+}
 static int processListNlst(cleanUpWorkerArgs *args);
 static int processRetr(cleanUpWorkerArgs *args);
+
+/* A worker that is stopped while it has a file to transfer leaves a note, and the control thread writes the log when it has joined it: a thread that
+   has been cancelled does as little as it can. */
+static void noteInterruptedTransfer(workerDataType *worker)
+{
+    const char *command = worker->theCommandReceived;
+
+    if (worker->commandReceived == 1 && worker->commandProcessed == 0 && worker->transferRecorded == 0 && command != NULL &&
+        (strncasecmp(command, "STOR", 4) == 0 || strncasecmp(command, "APPE", 4) == 0 || strncasecmp(command, "RETR", 4) == 0))
+    {
+        memcpy(worker->interruptedCommand, command, 4);
+        worker->interruptedCommand[4] = '\0';
+    }
+}
+
+void recordInterruptedTransfer(ftpDataType *ftpData, int theSocketId)
+{
+    workerDataType *worker = &ftpData->clients[theSocketId].workerData;
+    int upload;
+    const char *path;
+
+    if (worker->interruptedCommand[0] == '\0')
+        return;
+
+    /* the path is of the control thread, which does not change it before it has joined the worker */
+    upload = (strncasecmp(worker->interruptedCommand, "RETR", 4) != 0);
+    path = upload ? ftpData->clients[theSocketId].fileToStor.text : ftpData->clients[theSocketId].fileToRetr.text;
+    LOG_ACCESS(ftpData, theSocketId, "%s %s interrupted after %lld bytes", worker->interruptedCommand, path != NULL ? path : "", worker->transferBytes);
+    recordTransfer(ftpData, theSocketId, path, worker->transferBytes, upload ? 'i' : 'o', 0);
+    worker->interruptedCommand[0] = '\0';
+}
 
 void workerCleanup(cleanUpWorkerArgs *args)
 {
@@ -73,6 +128,14 @@ void workerCleanup(cleanUpWorkerArgs *args)
        reset, the next commands answered out of step). */
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
 
+    noteInterruptedTransfer(&ftpData->clients[theSocketId].workerData);
+
+    /* From here on no command is given to this worker (giveCommandToDataWorker looks at it with the mutex held): the control
+       thread must not write the data of the worker while they are being cleaned. */
+    pthread_mutex_lock(&ftpData->clients[theSocketId].conditionMutex);
+    ftpData->clients[theSocketId].workerData.socketIsReadyForConnection = 0;
+    pthread_mutex_unlock(&ftpData->clients[theSocketId].conditionMutex);
+
 	#ifdef OPENSSL_ENABLED
     /* Close the TLS data channel properly before closing the socket.
        SSL_shutdown() is bidirectional: it used to be called once, on a
@@ -81,7 +144,7 @@ void workerCleanup(cleanUpWorkerArgs *args)
        client could so receive a truncated record and abort the transfer
        ("GnuTLS -9 ... The server did not properly shut down TLS connection",
        e.g. FileZilla). */
-    if (ftpData->clients[theSocketId].dataChannelIsTls == 1)
+    if (ftpData->clients[theSocketId].workerData.dataIsTls == 1)
     {
         SSL *dataSsl = NULL;
 
@@ -129,6 +192,7 @@ void workerCleanup(cleanUpWorkerArgs *args)
     if (ftpData->clients[theSocketId].workerData.commandProcessed)
     {
         returnCode = socketPrintf(ftpData, theSocketId, "s", ftpData->clients[theSocketId].workerData.theCommandResponse);
+        ftpData->clients[theSocketId].transferReplyPending = 0;
         if (returnCode <= 0)
         {
             ftpData->clients[theSocketId].closeTheClient = 1;
@@ -152,6 +216,27 @@ void workerCleanup(cleanUpWorkerArgs *args)
         DYNMEM_freeAll(&ftpData->clients[theSocketId].workerData.memoryTable);
     }
 
+    /* the last thing: after this the control thread joins the thread and uses its data again */
+    __atomic_store_n(&ftpData->clients[theSocketId].workerData.threadHasFinished, 1, __ATOMIC_RELEASE);
+}
+
+/* What fclose() returned, with its errno */
+static int closeStorFile(ftpDataType *ftpData, int theSocketId)
+{
+    int previousCancelState, returnCode = 0, closeError = 0;
+    FILE *file;
+
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previousCancelState);
+    file = ftpData->clients[theSocketId].workerData.theStorFile;
+    ftpData->clients[theSocketId].workerData.theStorFile = NULL;
+    if (file != NULL)
+    {
+        returnCode = fclose(file);
+        closeError = errno;
+    }
+    pthread_setcancelstate(previousCancelState, NULL);
+    errno = closeError;
+    return returnCode;
 }
 
 static int processStorAppe(cleanUpWorkerArgs *args)
@@ -167,6 +252,21 @@ static int processStorAppe(cleanUpWorkerArgs *args)
 
     int isAppe = compareStringCaseInsensitive((char *)command, "APPE", strlen("APPE")) == 1;
 
+    ftpData->clients[theSocketId].workerData.transferStartedAt = time(NULL);
+
+    struct stat before;
+    int isNewFile = (stat(filePath, &before) != 0);
+
+    /* The stop of the worker (pthread_cancel) must not come while the file is open and not yet in the data of the worker, or while
+       it is being closed and still there: the first lost the descriptor, the second closed the file twice. As for a download. */
+    int fileCancelState;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &fileCancelState);
+
+    /* UMASK: a new file is made with its permissions, without a moment in which it has more */
+    if (isNewFile && (isAppe || restartPos == 0))
+        file = FILE_CreateWithMask(filePath, ftpData->clients[theSocketId].login.fileMask, isAppe ? "ab" : "wb");
+
+    if (file == NULL) {
     #ifdef LARGE_FILE_SUPPORT_ENABLED
         if (isAppe) {
             file = fopen64(filePath, "ab");
@@ -184,12 +284,17 @@ static int processStorAppe(cleanUpWorkerArgs *args)
             file = fopen(filePath, "wb");
         }
     #endif
+    }
 
+    int openError = errno;
     ftpData->clients[theSocketId].workerData.theStorFile = file;
+    pthread_setcancelstate(fileCancelState, NULL);
 
     if (file == NULL) {
-        LOG_ACCESS(ftpData, theSocketId, "%s %s failed: %s", isAppe ? "APPE" : "STOR", filePath, strerror(errno));
+        ftpData->clients[theSocketId].workerData.transferRecorded = 1;
+        LOG_ACCESS(ftpData, theSocketId, "%s %s failed: %s", isAppe ? "APPE" : "STOR", filePath, strerror(openError));
         returnCode = socketPrintf(ftpData, theSocketId, "s", "553 Unable to write the file\r\n");
+        ftpData->clients[theSocketId].transferReplyPending = 0;
         if (returnCode <= 0) {
             ftpData->clients[theSocketId].closeTheClient = 1;
             my_printf("\n Closing the client 6");
@@ -198,8 +303,21 @@ static int processStorAppe(cleanUpWorkerArgs *args)
         return -1;
     }
 
-    if (!isAppe && restartPos > 0) {
-        fseeko(file, restartPos, SEEK_SET);
+    /* A new file belongs to its owner from the beginning: one that is interrupted used to stay with the user of the server, and its owner could not
+       write it again. Without a word when it is not possible: the chown at the end of the upload says it. */
+    if (isNewFile && ftpData->clients[theSocketId].login.ownerShip.ownerShipSet == 1 &&
+        fchown(fileno(file), ftpData->clients[theSocketId].login.ownerShip.uid, ftpData->clients[theSocketId].login.ownerShip.gid) != 0) {
+        my_printf("\n the owner of the new file can not be set now");
+    }
+
+    /* not at the beginning of the file, over what is there */
+    if (!isAppe && restartPos > 0 && fseeko(file, restartPos, SEEK_SET) != 0) {
+        LOG_ACCESS(ftpData, theSocketId, "STOR %s failed: %s", filePath, strerror(errno));
+        recordTransfer(ftpData, theSocketId, filePath, 0, 'i', 0);
+        (void)closeStorFile(ftpData, theSocketId);
+        ftpData->clients[theSocketId].workerData.commandProcessed = 1;
+        snprintf(ftpData->clients[theSocketId].workerData.theCommandResponse, STRING_SZ_SMALL, "451 Requested action aborted: local error in processing\r\n");
+        return -1;
     }
 
     /* An upload used to end with "226 file stor ok" even when the data connection broke
@@ -209,8 +327,7 @@ static int processStorAppe(cleanUpWorkerArgs *args)
     char *block = (char *) DYNMEM_malloc(TRANSFER_BLOCK_SIZE, &ftpData->clients[theSocketId].workerData.memoryTable, "storBlock");
 
     if (block == NULL) {
-        fclose(file);
-        ftpData->clients[theSocketId].workerData.theStorFile = NULL;
+        (void)closeStorFile(ftpData, theSocketId);
         ftpData->clients[theSocketId].workerData.commandProcessed = 1;
         snprintf(ftpData->clients[theSocketId].workerData.theCommandResponse, STRING_SZ_SMALL, "451 Requested action aborted: local error in processing\r\n");
         return -1;
@@ -227,16 +344,30 @@ static int processStorAppe(cleanUpWorkerArgs *args)
         int bytesRead = 0;
         errno = 0;
 
-        if (ftpData->clients[theSocketId].dataChannelIsTls != 1) {
+        /* with a speed limit the data is read in slices, and after each one the connection waits for its turn */
+        int readSize = TRANSFER_BLOCK_SIZE;
+        long long uploadLimitKb = ftpData->clients[theSocketId].login.speedUploadKb;
+
+        if (uploadLimitKb > 0 && throttleSliceSize(uploadLimitKb) < readSize)
+            readSize = (int)throttleSliceSize(uploadLimitKb);
+
+        if (ftpData->clients[theSocketId].workerData.dataIsTls != 1) {
             bytesRead = read(ftpData->clients[theSocketId].workerData.socketConnection,
-                             block, TRANSFER_BLOCK_SIZE);
+                             block, readSize);
         }
     #ifdef OPENSSL_ENABLED
         else {
             if (ftpData->clients[theSocketId].workerData.passiveModeOn == 1 ||
                 ftpData->clients[theSocketId].workerData.activeModeOn == 1) {
-                bytesRead = SSL_read(ftpData->clients[theSocketId].workerData.serverSsl,
-                                     block, TRANSFER_BLOCK_SIZE);
+                /* The TLS object of the data connection is made by acceptSSLConnection(): if the handshake was never done there is none,
+                   and that is a failed read, not a crash. */
+                if (ftpData->clients[theSocketId].workerData.serverSsl == NULL) {
+                    errno = ENOTCONN;
+                    bytesRead = -1;
+                } else {
+                    bytesRead = SSL_read(ftpData->clients[theSocketId].workerData.serverSsl,
+                                         block, readSize);
+                }
             }
         }
     #endif
@@ -245,19 +376,31 @@ static int processStorAppe(cleanUpWorkerArgs *args)
         /* With TLS a broken connection can also show up as 0. A connection closed
            without the TLS closure alert is the end of the file, as many clients do
            just that; a reset or another system error is a failure. */
-        if (bytesRead <= 0 && ftpData->clients[theSocketId].dataChannelIsTls == 1) {
+        if (bytesRead <= 0 && ftpData->clients[theSocketId].workerData.dataIsTls == 1) {
             int readError = errno;
             SSL *dataSsl = ftpData->clients[theSocketId].workerData.serverSsl;
-            int sslError = SSL_get_error(dataSsl, bytesRead);
+            int sslError = (dataSsl != NULL) ? SSL_get_error(dataSsl, bytesRead) : SSL_ERROR_SSL;
+            unsigned long tlsErrorCode = ERR_peek_last_error();
+            int endOfFile = (sslError == SSL_ERROR_ZERO_RETURN);
+
+            /* OpenSSL reports the plain close and the reset as "unexpected EOF" (3.x: SSL_ERROR_SSL with that reason;
+               before: SSL_ERROR_SYSCALL with nothing in the queue): only the system error (EPIPE, ECONNRESET...) tells
+               one from the other. Anything else, as a record that can not be decrypted, is a failure. */
+            if (endOfFile == 0 && readError == 0) {
+                if (sslError == SSL_ERROR_SYSCALL && tlsErrorCode == 0)
+                    endOfFile = 1;
+                #ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+                if (sslError == SSL_ERROR_SSL && ERR_GET_REASON(tlsErrorCode) == SSL_R_UNEXPECTED_EOF_WHILE_READING)
+                    endOfFile = 1;
+                #endif
+            }
             ERR_clear_error();
 
-            /* OpenSSL reports both cases as "unexpected EOF": only the system error
-               (EPIPE, ECONNRESET...) tells the reset from the plain close */
-            if (sslError != SSL_ERROR_ZERO_RETURN && readError != 0) {
-                errno = readError;
-                bytesRead = -1;
-            } else {
+            if (endOfFile == 1) {
                 bytesRead = 0;
+            } else {
+                errno = (readError != 0) ? readError : EPROTO;
+                bytesRead = -1;
             }
         }
     #endif
@@ -265,6 +408,9 @@ static int processStorAppe(cleanUpWorkerArgs *args)
         if (bytesRead == 0) {
             break;
         } else if (bytesRead > 0) {
+            if (uploadLimitKb > 0)
+                throttleWait(ftpData, theSocketId, 1, uploadLimitKb, bytesRead);
+
             if (useRecords) {
                 /* STRU R: the markers are taken out, the data is the file */
                 bytesRead = recordDecode(block, bytesRead, &recordPending, &recordEnded);
@@ -281,6 +427,7 @@ static int processStorAppe(cleanUpWorkerArgs *args)
                 break;
             }
             bytesStored += bytesRead;
+            ftpData->clients[theSocketId].workerData.transferBytes = bytesStored;
 
             /* MIN_FREE_SPACE_MB: look at the disk every megabyte, so that an upload that
                has started with enough space can not go on until the disk is full */
@@ -310,20 +457,21 @@ static int processStorAppe(cleanUpWorkerArgs *args)
     DYNMEM_free(block, &ftpData->clients[theSocketId].workerData.memoryTable);
 
     /* buffered data is written by fclose: a full disk can show up only here */
-    if (fclose(file) != 0 && failure == NULL) {
+    if (closeStorFile(ftpData, theSocketId) != 0 && failure == NULL) {
         snprintf(failureText, sizeof(failureText), "write error: %s", strerror(errno));
         failure = "451 Requested action aborted: local error in processing\r\n";
     }
-    ftpData->clients[theSocketId].workerData.theStorFile = NULL;
 
     if (failure != NULL) {
         LOG_ACCESS(ftpData, theSocketId, "%s %s failed after %lld bytes: %s", isAppe ? "APPE" : "STOR", filePath, bytesStored, failureText);
+        recordTransfer(ftpData, theSocketId, filePath, bytesStored, 'i', 0);
         ftpData->clients[theSocketId].workerData.commandProcessed = 1;
         snprintf(ftpData->clients[theSocketId].workerData.theCommandResponse, STRING_SZ_SMALL, "%s", failure);
         return -1;
     }
 
     LOG_ACCESS(ftpData, theSocketId, "%s %s: %lld bytes received", isAppe ? "APPE" : "STOR", filePath, bytesStored);
+    recordTransfer(ftpData, theSocketId, filePath, bytesStored, 'i', 1);
 
     if (ftpData->clients[theSocketId].login.ownerShip.ownerShipSet == 1) {
         FILE_doChownFromUidGid(filePath, ftpData->clients[theSocketId].login.ownerShip.uid,
@@ -345,6 +493,14 @@ static void dataConnectionIsReady(ftpDataType *ftpData, int theSocketId)
 {
     pthread_mutex_lock(&ftpData->clients[theSocketId].conditionMutex);
     ftpData->clients[theSocketId].workerData.socketIsReadyForConnection = 1;
+    pthread_mutex_unlock(&ftpData->clients[theSocketId].conditionMutex);
+}
+
+static void fixDataProtection(ftpDataType *ftpData, int theSocketId)
+{
+    pthread_mutex_lock(&ftpData->clients[theSocketId].conditionMutex);
+    if (ftpData->clients[theSocketId].workerData.dataIsTls == -1)
+        ftpData->clients[theSocketId].workerData.dataIsTls = ftpData->clients[theSocketId].dataChannelIsTls;
     pthread_mutex_unlock(&ftpData->clients[theSocketId].conditionMutex);
 }
 
@@ -379,8 +535,9 @@ static int acceptConnection(cleanUpWorkerArgs *args)
 
         while (tries > 0)
         {
-            setRandomicPort(ftpData, theSocketId);
-            ftpData->clients[theSocketId].workerData.passiveListeningSocket = createPassiveSocket(ftpData->clients[theSocketId].workerData.connectionPort);
+            if (setRandomicPort(ftpData, theSocketId) == 0)
+                break;
+            ftpData->clients[theSocketId].workerData.passiveListeningSocket = createPassiveSocket(ftpData->clients[theSocketId].workerData.connectionPort, &ftpData->clients[theSocketId].workerData.passiveListeningSocket);
 
             if (ftpData->clients[theSocketId].workerData.passiveListeningSocket != -1)
             {
@@ -392,8 +549,11 @@ static int acceptConnection(cleanUpWorkerArgs *args)
         if (ftpData->clients[theSocketId].workerData.passiveListeningSocket == -1)
         {
             LOG_CLIENT(ftpData, theSocketId, LOG_ERROR_PREFIX, "no free passive port between RANDOM_PORT_START and RANDOM_PORT_END");
-            markClientForClosing(ftpData, theSocketId, "no passive port available");
-            my_printf("\n Closing the client 1");
+            int failedCancelState = dataReplyBegin();
+            returnCode = socketPrintf(ftpData, theSocketId, "s", "425 Can't open data connection.\r\n");
+            dataReplyEnd(ftpData, theSocketId, returnCode, failedCancelState);
+            if (returnCode <= 0)
+                markClientForClosing(ftpData, theSocketId, "no passive port available");
             return -1;
         }
 
@@ -423,7 +583,7 @@ static int acceptConnection(cleanUpWorkerArgs *args)
             {
                 returnCode = -1;
                 my_printfError("\nUnknown passive state, should be PASV or EPSV");
-                perror("Unknown passive state, should be PASV or EPSV");
+                LOGF("%sUnknown passive state, should be PASV or EPSV", LOG_ERROR_PREFIX);
             }
 
             dataReplyEnd(ftpData, theSocketId, returnCode, previousCancelState);
@@ -510,8 +670,9 @@ static int acceptConnection(cleanUpWorkerArgs *args)
             if (ftpData->clients[theSocketId].workerData.socketConnection != -1)
             {
                 ftpData->clients[theSocketId].workerData.socketIsConnected = 1;
+                fixDataProtection(ftpData, theSocketId);
                 #ifdef OPENSSL_ENABLED
-                if (ftpData->clients[theSocketId].dataChannelIsTls == 1)
+                if (ftpData->clients[theSocketId].workerData.dataIsTls == 1)
                 {
                     if (acceptSSLConnection(theSocketId, ftpData) < 0)
                     {
@@ -574,12 +735,13 @@ static int acceptConnection(cleanUpWorkerArgs *args)
     }
 
     ftpData->clients[theSocketId].workerData.socketIsConnected = 1;
+    fixDataProtection(ftpData, theSocketId);
 
     #ifdef OPENSSL_ENABLED
     /* RFC 4217 section 7: the server is the TLS server on the data connection also when
        it is the one that opens the TCP connection. The handshake starts after the 200:
        the client waits for it before it starts TLS. */
-    if (ftpData->clients[theSocketId].dataChannelIsTls == 1)
+    if (ftpData->clients[theSocketId].workerData.dataIsTls == 1)
     {
         if (acceptSSLConnection(theSocketId, ftpData) < 0)
         {
@@ -598,6 +760,9 @@ static int processRetr(cleanUpWorkerArgs *args)
 	int theSocketId = args->socketId;
     long long int writenSize = 0, writeReturn = 0;
 
+    ftpData->clients[theSocketId].workerData.transferStartedAt = time(NULL);
+    ftpData->clients[theSocketId].workerData.transferBytes = 0;
+
     my_printf("\n ftpData->clients[theSocketId].workerData.transferRestartAtByte = %lld", ftpData->clients[theSocketId].workerData.transferRestartAtByte);
 
     writenSize = writeRetrFile(ftpData, theSocketId, ftpData->clients[theSocketId].workerData.transferRestartAtByte, ftpData->clients[theSocketId].workerData.theStorFile);
@@ -607,6 +772,7 @@ static int processRetr(cleanUpWorkerArgs *args)
         /* the file was being sent and the data connection failed: it used to be
            answered "550 unable to open the file for reading" */
         LOG_ACCESS(ftpData, theSocketId, "RETR %s failed: data connection error: %s", ftpData->clients[theSocketId].fileToRetr.text, strerror(errno));
+        recordTransfer(ftpData, theSocketId, ftpData->clients[theSocketId].fileToRetr.text, ftpData->clients[theSocketId].workerData.transferBytes, 'o', 0);
         ftpData->clients[theSocketId].workerData.commandProcessed = 1;
         snprintf(ftpData->clients[theSocketId].workerData.theCommandResponse, STRING_SZ_SMALL, "426 Connection closed; transfer aborted\r\n");
         return -1;
@@ -614,8 +780,10 @@ static int processRetr(cleanUpWorkerArgs *args)
 
     if (writenSize <= -1)
     {
+        ftpData->clients[theSocketId].workerData.transferRecorded = 1;
         LOG_ACCESS(ftpData, theSocketId, "RETR %s failed", ftpData->clients[theSocketId].fileToRetr.text);
         writeReturn = socketPrintf(ftpData, theSocketId, "s", "550 unable to open the file for reading\r\n");
+        ftpData->clients[theSocketId].transferReplyPending = 0;
 
         if (writeReturn <= 0)
         {
@@ -628,10 +796,21 @@ static int processRetr(cleanUpWorkerArgs *args)
     }
 
     LOG_ACCESS(ftpData, theSocketId, "RETR %s: %lld bytes sent", ftpData->clients[theSocketId].fileToRetr.text, writenSize);
+    recordTransfer(ftpData, theSocketId, ftpData->clients[theSocketId].fileToRetr.text, writenSize, 'o', 1);
     ftpData->clients[theSocketId].workerData.commandProcessed = 1;
     snprintf(ftpData->clients[theSocketId].workerData.theCommandResponse, STRING_SZ_SMALL, "226-File successfully transferred\r\n226 done\r\n");
 
     return 1;
+}
+
+/* A listing fails only when it can not be written on the data connection: closed by the client (a cancelled listing) or too slow.
+   As for RETR (RFC 959): 426, and the session goes on. It used to be closed. */
+static int listingFailed(ftpDataType *ftpData, int theSocketId)
+{
+    LOG_ACCESS(ftpData, theSocketId, "%.4s failed: data connection error", ftpData->clients[theSocketId].workerData.theCommandReceived);
+    ftpData->clients[theSocketId].workerData.commandProcessed = 1;
+    snprintf(ftpData->clients[theSocketId].workerData.theCommandResponse, STRING_SZ_SMALL, "426 Connection closed; transfer aborted\r\n");
+    return -1;
 }
 
 static int processListNlst(cleanUpWorkerArgs *args)
@@ -649,8 +828,7 @@ static int processListNlst(cleanUpWorkerArgs *args)
                                   ftpData->clients[theSocketId].mlstFacts, &theFiles,
                                   &ftpData->clients[theSocketId].workerData.memoryTable) <= 0)
         {
-            markClientForClosing(ftpData, theSocketId, "the listing could not be sent");
-            return -1;
+            return listingFailed(ftpData, theSocketId);
         }
 
         ftpData->clients[theSocketId].workerData.commandProcessed = 1;
@@ -671,9 +849,7 @@ static int processListNlst(cleanUpWorkerArgs *args)
                                            &theFiles, theCommandType, &ftpData->clients[theSocketId].workerData.memoryTable);
     if (returnCode <= 0)
     {
-        markClientForClosing(ftpData, theSocketId, "the listing could not be sent");
-        my_printf("\n Closing the client 9");
-        return -1;
+        return listingFailed(ftpData, theSocketId);
     }
 
     ftpData->clients[theSocketId].workerData.commandProcessed = 1;
@@ -684,6 +860,7 @@ static int processListNlst(cleanUpWorkerArgs *args)
 
 void *connectionWorkerHandle(cleanUpWorkerArgs *args)
 {
+  signalBlockReloadInThisThread();
   ftpDataType *ftpData = args->ftpData;
   int theSocketId = args->socketId;
 

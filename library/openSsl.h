@@ -57,12 +57,20 @@ void initOpenssl();
 void cleanupOpenssl();
 int thread_cleanup(void);
 int thread_setup(void);
-SSL_CTX *createServerContext();
-void configureContext(SSL_CTX *ctx, const char *certificatePath, const char* privateCertificatePath);
+/* The context of the server, or NULL with the reason in error (and the rest of the errors of OpenSSL in its queue).
+   minVersion "1.2" or "1.3"; ciphers: an OpenSSL cipher list (TLS 1.2 and lower); cipherSuites: the TLS 1.3 suites ("" = those of OpenSSL).
+   keyPasswordFile: the file with the password of the private key, "" = the key has none */
+#define TLS_ERROR_SIZE 4096
+SSL_CTX *createServerContext(const char *certificatePath, const char *privateCertificatePath, const char *keyPasswordFile,
+                             const char *minVersion, const char *ciphers, const char *cipherSuites, char *error, size_t errorSize);
+
+/* The end of validity of the certificate, as text */
+long long int tlsCertificateEndTime(SSL_CTX *ctx);          /* seconds since 1970, 0 = not known */
+const char *tlsCertificateEnd(SSL_CTX *ctx, char *text, size_t size);
 
 /* Bounded bidirectional TLS close and bounded SSL_write on a socket that may
    be non-blocking. See the comments in openSsl.c. */
-int tlsShutdownBounded(SSL *ssl, int fd, int sendTimeoutMs, int peerTimeoutMs, const volatile int *stopRequested);
+int tlsShutdownBounded(SSL *ssl, int fd, int sendTimeoutMs, int peerTimeoutMs, const _Atomic int *stopRequested);
 int tlsWriteBounded(SSL *ssl, int fd, const void *buffer, int length, int timeoutMs);
 #ifdef __cplusplus
 }
@@ -81,7 +89,7 @@ int tlsWriteBounded(SSL *ssl, int fd, const void *buffer, int length, int timeou
 #include <stddef.h>
 
 #define PASSWORD_HASH_PREFIX "$pbkdf2-sha256$"
-#define PASSWORD_HASH_DEFAULT_ITERATIONS 100000
+#define PASSWORD_HASH_DEFAULT_ITERATIONS 600000
 #define PASSWORD_HASH_MAX_ITERATIONS 10000000
 #define PASSWORD_HASH_BUFFER_SIZE 128
 

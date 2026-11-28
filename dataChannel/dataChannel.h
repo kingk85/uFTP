@@ -9,6 +9,8 @@ typedef struct {
 } cleanUpWorkerArgs;
 
 void workerCleanup(cleanUpWorkerArgs *args);
+/* After the worker has been joined: the line in the logs of a transfer that it did not end */
+void recordInterruptedTransfer(ftpDataType *ftpData, int theSocketId);
 void *connectionWorkerHandle(cleanUpWorkerArgs *args);
 
 #endif /* DATA_CHANNEL_H */

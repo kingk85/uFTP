@@ -10,11 +10,18 @@ Documentation: **<https://www.uftpserver.com/docs/>** · Website: <https://www.u
 - **Simple:** one program and one configuration file (`uftpd.cfg`), every option explained in the file.
 - **FTP and FTPS:** explicit TLS (`AUTH TLS`) on control and data connections, passive and active mode, IPv4 and IPv6.
 - **Light:** one process with a few threads, not one process per client. Tested with 50,000 open connections.
-- **Portable:** plain C for Linux and POSIX systems (x86, x64, ARM), can be built as a static binary. Works on a Raspberry Pi.
-- **Careful by default:** hashed passwords, limits per address and per account, login lock-out, a free space guard, and a ready `fail2ban` filter.
+- **Portable:** plain C for Linux and POSIX systems (x86, x64, ARM). Works on a Raspberry Pi.
+- **Careful by default:** hashed passwords, permissions and speed limits for each user, limits per address and per account, login lock-out, a free space guard, and a ready `fail2ban` filter.
+- **Your users, your way:** users in a separate file, or from a database, LDAP or an API through an [authentication hook](https://www.uftpserver.com/docs/auth-hook/) (examples in `contrib/auth-hooks/`).
+- **Useful for backups:** `HASH`/`XSHA256` and `MFMT` so that `lftp` and others move only what changed, and [`SITE RUN`](https://www.uftpserver.com/docs/site-run/) to start a backup or a dump on the server (`contrib/site-commands/`).
+- **Without root, in a container:** a hardened `systemd` unit and a Docker image that does not run as root (`contrib/`).
+- **Quiet and tidy:** `SIGTERM` lets the transfers in progress end; with the log off the server writes nothing, for devices with no place to write.
+- **Easy to watch:** health pages, metrics for Prometheus, `uftpctl` and `uFTP --check`; a new certificate without a restart.
 - **Tested:** an automatic test suite (`test/run_tests.sh`), fuzzing, and builds with AddressSanitizer and ThreadSanitizer.
 
 ## Quick start
+
+Use these commands for a first installation.
 
 ```bash
 sudo apt-get install git gcc make libssl-dev
@@ -22,8 +29,17 @@ git clone https://github.com/kingk85/uFTP.git
 cd uFTP
 make ENABLE_OPENSSL_SUPPORT="-D OPENSSL_ENABLED" LIBS="-lpthread -lssl -lcrypto"
 sudo cp build/uFTP /sbin/uFTP
-sudo cp uftpd.cfg /etc/uftpd.cfg      # edit the users at the end of the file
-sudo uFTP
+sudo mkdir -p /etc/uftp
+sudo install -o root -g root -m 0600 uftpd.cfg /etc/uftp/uftpd.cfg
+sudo install -d -o root -g root -m 0750 /srv/ftp/alice
+/sbin/uFTP --hash-password
+sudoedit /etc/uftp/uftpd.cfg
+```
+
+Enable the example account at the end of `/etc/uftp/uftpd.cfg` and set its password hash. Create the certificate and private key before starting this OpenSSL build. [TLS and certificates](https://www.uftpserver.com/docs/tls/)
+
+```bash
+(cd /etc/uftp && sudo /sbin/uFTP --check /etc/uftp/uftpd.cfg && sudo /sbin/uFTP)
 ```
 
 Next: [installation](https://www.uftpserver.com/docs/installation/) ·

@@ -37,6 +37,7 @@
 #include <sys/wait.h>
 
 #include "fileManagement.h"
+#include "signals.h"
 #include "../debugHelper.h"
 /* syslog.h defines LOG_INFO and LOG_DEBUG as priorities; here they are the uFTP log
    macros (only LOG_ERR of syslog is used in this file) */
@@ -44,7 +45,7 @@
 #undef LOG_DEBUG
 #include "log.h"
 
-#define LOCKFILE "/var/run/uFTP.pid"
+#define LOCKFILE "/run/uftp/uFTP.pid"
 #define LOCKMODE (S_IRUSR|S_IWUSR|S_IRGRP|S_IROTH)
 #define MAXIMUM_IDLE_TIME			60
 
@@ -55,8 +56,15 @@ int isProcessAlreadyRunning(void)
     int fd;
     int returnCode;
     char buf[101];
+
     memset(buf, 0,101);
-    fd = open(LOCKFILE, O_RDWR|O_CREAT, LOCKMODE);
+    if (mkdir("/run/uftp", 0750) < 0 && errno != EEXIST)
+    {
+        syslog(LOG_ERR, "can’t create /run/uftp for the process lock: %s", strerror(errno));
+        exit(1);
+    }
+
+    fd = open(LOCKFILE, O_RDWR|O_CREAT|O_NOFOLLOW, LOCKMODE);
     if (fd < 0) 
     {
         syslog(LOG_ERR, "can’t open %s: %s", LOCKFILE, strerror(errno));
@@ -162,10 +170,14 @@ void respawnProcess(void)
         if (spawnedProcess == 0)
         {
             //is child, exit from the loop
+            uftpSupervisedChild = 0;         /* after a restart it is the pid of the server of before: the signals are not passed on to it */
             signal(SIGCHLD, SIG_IGN);
             my_printf("\nRespawn mode is active");
             break;
         }
+
+        if (spawnedProcess > 0)
+            uftpSupervisedChild = spawnedProcess;      /* a stop request is passed on to it (signals.c) */
 
         if (spawnedProcess < 0)
         {
@@ -187,6 +199,12 @@ void respawnProcess(void)
         }
         else if (WIFEXITED(returnStatus))
         {
+            if (WEXITSTATUS(returnStatus) == UFTP_EXIT_STOPPED_ON_REQUEST || uftpShutdownRequested)
+            {
+                LOGF_NOW("%sSupervisor: server process %d stopped on request, exiting", LOG_INFO_PREFIX, (int)spawnedProcess);
+                exit(0);
+            }
+
             if (WEXITSTATUS(returnStatus) == 99)
             {
                 LOGF_NOW("%sSupervisor: server process %d exited with code 99, not restarting it", LOG_INFO_PREFIX, (int)spawnedProcess);
@@ -200,6 +218,12 @@ void respawnProcess(void)
         }
         else if (WIFSIGNALED(returnStatus))
         {
+            if (uftpShutdownRequested)
+            {
+                LOGF_NOW("%sSupervisor: server process %d ended (signal %d) after a stop request, exiting", LOG_INFO_PREFIX, (int)spawnedProcess, WTERMSIG(returnStatus));
+                exit(0);
+            }
+
             LOGF_NOW("%sSupervisor: server process %d killed by signal %d (%s)%s, restarting in 1 second", LOG_ERROR_PREFIX,
                      (int)spawnedProcess, WTERMSIG(returnStatus), strsignal(WTERMSIG(returnStatus)),
                      WCOREDUMP(returnStatus) ? ", core dumped" : "");
@@ -212,12 +236,13 @@ void respawnProcess(void)
 
 void *watchDog(void * arg)
 {
-	WatchDogTime = (int)time(NULL);
+	signalBlockReloadInThisThread();
+	__atomic_store_n(&WatchDogTime, (int)time(NULL), __ATOMIC_RELAXED);
 
 	while(1)
 	{
 		//Check if the time is expired
-		if ((int)time(NULL) - WatchDogTime > WatchDogTimerTimeOut)
+		if ((int)time(NULL) - __atomic_load_n(&WatchDogTime, __ATOMIC_RELAXED) > WatchDogTimerTimeOut)
 		{
 			my_printf("\nWatchDog Time Expired");
 			LOGF_NOW("%sWatchdog: the control loop has been blocked for more than %d seconds, exiting with code 98", LOG_FATAL_PREFIX, WatchDogTimerTimeOut);
@@ -232,5 +257,12 @@ void *watchDog(void * arg)
 
 void updateWatchDogTime(int theTime)
 {
-	WatchDogTime = theTime;
+	__atomic_store_n(&WatchDogTime, theTime, __ATOMIC_RELAXED);
+}
+
+int watchDogAge(void)
+{
+	int age = (int)time(NULL) - __atomic_load_n(&WatchDogTime, __ATOMIC_RELAXED);
+
+	return age > 0 ? age : 0;
 }

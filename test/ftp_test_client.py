@@ -62,7 +62,8 @@ class FtpControl:
     def start_tls(self):
         code, text = self.cmd("AUTH TLS")
         assert code == 234, text
-        self.sock = tls_client_context().wrap_socket(self.sock, server_hostname=HOST)
+        self.tls_context = tls_client_context()
+        self.sock = self.tls_context.wrap_socket(self.sock, server_hostname=HOST)
         self.file = self.sock.makefile("rb")
 
     # ---- data connections ------------------------------------------------
@@ -79,6 +80,17 @@ class FtpControl:
         assert code == 229, text
         port = int(re.search(r"\(\|\|\|(\d+)\|\)", text).group(1))
         return socket.create_connection((self.host, port), timeout=5)
+
+    def data_tls(self, raw=None, context=None, session=None):
+        """A data connection over TLS. By default it resumes the session of this control connection, as
+        TLS_REQUIRE_SESSION_REUSE (on by default) asks. context: a TLS context with a version of its own."""
+        if context is None:
+            context = getattr(self, "tls_context", None) or tls_client_context()
+        if session is None:
+            session = getattr(self.sock, "session", None)
+        if raw is None:
+            raw = self.pasv()
+        return context.wrap_socket(raw, server_hostname=HOST, session=session)
 
     def download(self, command, data_sock):
         """Run a command that sends data to the client: (final code, bytes)."""

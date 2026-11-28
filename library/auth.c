@@ -55,13 +55,13 @@ static int function_conversation(int num_msg, const struct pam_message **msg, st
     return PAM_SUCCESS;
 }
 
-int authenticateSystem(const char *username, const char *password)
+int authenticateSystem(const char *service, const char *username, const char *password)
 {
     const struct pam_conv local_conversation = { function_conversation, (void *)password };
     pam_handle_t *local_auth_handle = NULL; // this gets set by pam_start
     int retval, accepted = 0;
 
-    retval = pam_start("sudo", username, &local_conversation, &local_auth_handle);
+    retval = pam_start(service, username, &local_conversation, &local_auth_handle);
 
     if (retval != PAM_SUCCESS)
     {
@@ -90,14 +90,24 @@ int authenticateSystem(const char *username, const char *password)
 }
 
 
-void loginCheck(char *name, char *password, loginDataType *login, DYNMEM_MemoryTable_DataType **memoryTable)
+void loginCheck(const char *service, char *name, char *password, loginDataType *login, DYNMEM_MemoryTable_DataType **memoryTable)
 {
-    if (authenticateSystem(name, password) == 1)
+    if (authenticateSystem(service, name, password) == 1)
+    {
+        loginFillFromSystemUser(name, login, memoryTable);
+    }
+}
+
+/* What follows a password that PAM has accepted: the data of the system user (home, owner...). Separate from the check, which can take seconds and
+   runs in a thread of its own (startSlowJob), while this runs in the control thread. */
+void loginFillFromSystemUser(char *name, loginDataType *login, DYNMEM_MemoryTable_DataType **memoryTable)
+{
     {
     	struct passwd *pass;
     	pass = getpwnam(name);
 
-    	if (pass == NULL)
+    	/* without a home there is no place for the user (the code below would look before the beginning of an empty text) */
+    	if (pass == NULL || pass->pw_dir == NULL || pass->pw_dir[0] == '\0')
     	{
     		login->userLoggedIn = 0;
     		return;
@@ -126,6 +136,7 @@ void loginCheck(char *name, char *password, loginDataType *login, DYNMEM_MemoryT
 			login->ownerShip.uid = pass->pw_uid;
 			login->ownerShip.gid = pass->pw_gid;
 			login->ownerShip.ownerShipSet = 1;
+			login->permissions = USER_PERMISSION_ALL;      /* the users of the system have no permissions in the configuration */
 			login->userLoggedIn = 1;
 
 //			my_printf("\nLogin as: %s", pass->pw_name);

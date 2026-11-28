@@ -54,7 +54,7 @@ def _read_banner(port, timeout):
 class UFTPTestServer:
 
     def __init__(self, port=2121, idle_timeout=60, users=None, binary=DEFAULT_BIN,
-                 max_connections=50, max_per_ip=50, extra_config=None):
+                 max_connections=50, max_per_ip=50, extra_config=None, extra_env=None):
         self.port = port
         self.idle_timeout = idle_timeout
         self.users = users or DEFAULT_USERS
@@ -62,6 +62,7 @@ class UFTPTestServer:
         self.max_connections = max_connections
         self.max_per_ip = max_per_ip
         self.extra_config = extra_config or {}
+        self.extra_env = extra_env or {}          # environment variables for the server process (for example LD_PRELOAD)
         self.workdir = None
         self.process = None
         self.pgid = None
@@ -168,6 +169,7 @@ class UFTPTestServer:
         self.process = subprocess.Popen([self.binary], cwd=self.workdir,
                                         stdin=subprocess.DEVNULL,
                                         stdout=self._log, stderr=subprocess.STDOUT,
+                                        env=dict(os.environ, **self.extra_env) if self.extra_env else None,
                                         start_new_session=True)
         self.pgid = self.process.pid
 

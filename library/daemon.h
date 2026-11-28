@@ -34,6 +34,7 @@ void daemonize(const char *cmd);
 void respawnProcess(void);
 void *watchDog(void * arg);
 void updateWatchDogTime(int theTime);
+int watchDogAge(void);                 /* seconds since the last turn of the control loop */
 
 #ifdef __cplusplus
 }

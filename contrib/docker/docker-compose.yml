@@ -1,0 +1,30 @@
+# Prepare a configuration as described in README.md, then run docker compose up -d.
+services:
+  uftp:
+    build:
+      context: ../..
+      dockerfile: contrib/docker/Dockerfile
+    image: uftp
+    restart: unless-stopped
+    stop_grace_period: 40s                     # docker stop: uFTP lets the transfers in progress end (SHUTDOWN_GRACE_SECONDS, 30 s by default)
+    ports:
+      - "21:2121"
+      - "40000-40100:40000-40100"
+    volumes:
+      - ./ftp-data:/srv/ftp
+      - ./tls:/etc/uftp/tls                     # the certificate: a self-signed one is made here at the first start; put your own cert.pem and key.pem
+      - type: bind
+        source: ${UFTP_DOCKER_CONFIG:?Set UFTP_DOCKER_CONFIG to your configuration file}
+        target: /etc/uftp/uftpd.cfg
+        read_only: true
+        bind:
+          create_host_path: false
+    # the container can not gain privileges, has no capability and a read-only disk (the log folder is a tmpfs)
+    read_only: true
+    tmpfs:
+      - /var/log/uftp:uid=10001,gid=10001
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

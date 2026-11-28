@@ -197,8 +197,10 @@ class PermissionDeniedTests(ScenarioCase):
 
     def test_rmd_of_a_directory_others_can_write(self):
         self.make_dir("shared", 0o777)
+        self.make_dir("shared/sub", 0o777)
         c = self.connect()
-        self.assertReply(c, "RMD shared", 250)
+        self.assertReply(c, "RMD shared/sub", 250)
+        self.assertReply(c, "RMD shared", 550, "No permissions")       # the home can not be written
 
     def test_mkd_in_a_directory_the_user_can_not_write(self):
         self.make_dir("closed", 0o755)
@@ -291,6 +293,184 @@ class PermissionDeniedTests(ScenarioCase):
 
 # ---------------------------------------------------------------------------------------
 # SITE CHMOD: the same rule of the other commands that change a file, and no change of owner.
+# ---------------------------------------------------------------------------------------
+# A group that matches is not an owner: only the group bits count.
+# ---------------------------------------------------------------------------------------
+def my_group_name():
+    try:
+        return grp.getgrgid(os.getegid()).gr_name
+    except KeyError:
+        return None
+
+
+@unittest.skipIf(IS_ROOT or os.getegid() == 0, "needs a normal account: with root the owner would be root")
+@unittest.skipIf(other_owner() is None or my_group_name() is None, "no other account (nobody) or group name")
+class GroupPermissionTests(ScenarioCase):
+    """The FTP user is configured as <other account>:<the group of the files>. The files of the
+    tests belong to the test account and to that same group, so for uFTP they are "group files":
+    the group bits decide, like in the system. It used to be uid OR gid: any file of the group
+    gave full access, whatever its group bits (a 0600 file could be read)."""
+
+    server_port = PORT + 10
+    extra_config = {"USER_NAME_OWNER_0": other_owner()[0] if other_owner() else "nobody",
+                    "GROUP_NAME_OWNER_0": my_group_name() or "nogroup"}
+
+    def test_retr_of_a_file_the_group_can_not_read(self):
+        self.make_file("private.txt", 0o600, b"secret")
+        c = self.connect()
+        self.refused_transfer(c, "RETR private.txt", 550, "no reading permission")
+
+    def test_retr_of_a_file_only_others_can_read_is_refused_to_the_group(self):
+        """0604: the group has no bit, the others do. A group member gets the group bits only."""
+        self.make_file("odd.txt", 0o604, b"odd")
+        c = self.connect()
+        self.refused_transfer(c, "RETR odd.txt", 550, "no reading permission")
+
+    def test_retr_of_a_file_the_group_can_read(self):
+        self.make_file("group.txt", 0o640, b"for the group")
+        c = self.connect()
+        self.assertEqual(c.download("RETR group.txt", c.pasv()), (226, b"for the group"))
+
+    def test_stor_over_a_file_the_group_can_not_write(self):
+        self.make_file("group.txt", 0o640, b"original")
+        c = self.connect()
+        self.refused_transfer(c, "STOR group.txt", 550, "no permission to overwrite")
+        with open(os.path.join(self.server.home, "group.txt"), "rb") as f:
+            self.assertEqual(f.read(), b"original")
+
+    def test_stor_over_a_file_the_group_can_write(self):
+        self.make_file("group.txt", 0o660, b"original")
+        c = self.connect()
+        self.assertEqual(c.upload("STOR group.txt", c.pasv(), b"changed"), 226)
+        with open(os.path.join(self.server.home, "group.txt"), "rb") as f:
+            self.assertEqual(f.read(), b"changed")
+
+    def test_appe_over_a_file_the_group_can_not_write(self):
+        self.make_file("group.txt", 0o640, b"original")
+        c = self.connect()
+        self.refused_transfer(c, "APPE group.txt", 550, "no permission to append")
+
+    def test_dele_of_a_file_the_group_can_not_write(self):
+        self.make_file("group.txt", 0o640)
+        c = self.connect()
+        self.assertReply(c, "DELE group.txt", 550, "no permissions")
+        self.assertTrue(os.path.exists(os.path.join(self.server.home, "group.txt")))
+
+    def test_dele_of_a_file_the_group_can_write(self):
+        self.make_dir("shared", 0o770)
+        self.make_file("shared/group.txt", 0o660)
+        c = self.connect()
+        self.assertReply(c, "DELE shared/group.txt", 250)
+        self.assertFalse(os.path.exists(os.path.join(self.server.home, "shared", "group.txt")))
+
+    def test_stor_in_a_directory_the_group_can_not_write(self):
+        self.make_dir("closed", 0o750)
+        c = self.connect()
+        self.refused_transfer(c, "STOR closed/new.txt", 550, "No permissions to write")
+        self.assertFalse(os.path.exists(os.path.join(self.server.home, "closed", "new.txt")))
+
+    def test_stor_in_a_directory_the_group_can_write(self):
+        self.make_dir("shared", 0o770)
+        c = self.connect()
+        self.assertEqual(c.upload("STOR shared/new.txt", c.pasv(), b"new"), 226)
+
+    def test_mkd_in_a_directory_the_group_can_not_write(self):
+        self.make_dir("closed", 0o750)
+        c = self.connect()
+        self.assertReply(c, "MKD closed/sub", 550, "no permition to create")
+
+    def test_rmd_of_a_directory_the_group_can_not_write(self):
+        self.make_dir("closed", 0o750)
+        c = self.connect()
+        self.assertReply(c, "RMD closed", 550, "No permissions")
+        self.assertTrue(os.path.isdir(os.path.join(self.server.home, "closed")))
+
+
+@unittest.skipIf(IS_ROOT or os.getegid() == 0, "needs a normal account: with root the owner would be root")
+@unittest.skipIf(my_group_name() is None, "no group name for the test account")
+class FileOwnerPermissionTests(ScenarioCase):
+    """The control of the previous class: the FTP user IS the owner of the files (same account).
+    The owner keeps full access whatever the mode bits say (it could chmod the file)."""
+
+    server_port = PORT + 11
+    extra_config = {"USER_NAME_OWNER_0": pwd.getpwuid(os.geteuid()).pw_name,
+                    "GROUP_NAME_OWNER_0": my_group_name() or "nogroup"}
+
+    def test_the_owner_reads_a_file_with_no_group_and_other_bits(self):
+        self.make_file("mine.txt", 0o600, b"mine")
+        c = self.connect()
+        self.assertEqual(c.download("RETR mine.txt", c.pasv()), (226, b"mine"))
+
+    def test_the_owner_writes_a_file_with_no_group_and_other_bits(self):
+        self.make_file("mine.txt", 0o600, b"before")
+        c = self.connect()
+        self.assertEqual(c.upload("STOR mine.txt", c.pasv(), b"after"), 226)
+
+    def test_the_owner_writes_in_a_directory_with_no_group_and_other_bits(self):
+        self.make_dir("mine", 0o700)
+        c = self.connect()
+        self.assertEqual(c.upload("STOR mine/new.txt", c.pasv(), b"new"), 226)
+
+
+# ---------------------------------------------------------------------------------------
+# A chown that can not be done is said, and does not stop the upload.
+# ---------------------------------------------------------------------------------------
+@unittest.skipIf(IS_ROOT, "as root the chown works: nothing to warn about")
+@unittest.skipIf(other_owner() is None, "no other account (nobody) to configure as owner")
+class ChownWithoutPrivilegesTests(ScenarioCase):
+    """uFTP does not run as root and the user is configured with another owner: the files it
+    creates can not be given to that owner. The upload succeeds (it did) and the log says why
+    the owner is not the configured one (it said nothing)."""
+
+    server_port = PORT + 12
+    owner = other_owner()
+    extra_config = {"USER_NAME_OWNER_0": owner[0] if owner else "nobody",
+                    "GROUP_NAME_OWNER_0": owner[1] if owner else "nogroup",
+                    "MAXIMUM_LOG_FILES": 1}                 # the test server does not write a log by default
+
+    def log_has(self, text, count=1, timeout=6):
+        deadline = time.monotonic() + timeout
+        while True:
+            lines = [line for line in self.server.log_folder_text().splitlines() if text in line]
+            if len(lines) >= count or time.monotonic() > deadline:
+                return lines
+            time.sleep(0.2)
+
+    def test_the_start_of_the_server_says_the_owner_can_not_be_assigned(self):
+        lines = self.log_has("does not run as root")
+        self.assertTrue(lines, "no warning at start")
+        self.assertIn("username", lines[0])               # the FTP user it is about
+        self.assertIn(self.owner[0], lines[0])            # and the owner that will not be assigned
+
+    def test_a_failed_chown_after_stor_is_logged_and_the_upload_succeeds(self):
+        self.make_dir("shared", 0o777)
+        c = self.connect()
+        self.assertEqual(c.upload("STOR shared/up.txt", c.pasv(), b"data"), 226)
+        stored = os.path.join(self.server.home, "shared", "up.txt")
+        with open(stored, "rb") as f:
+            self.assertEqual(f.read(), b"data")
+        self.assertEqual(os.stat(stored).st_uid, os.geteuid())   # the owner could not be changed
+        self.assertTrue(self.log_has("chown of a created file"), "the failed chown is not in the log")
+
+    def test_a_failed_chown_after_mkd_is_logged_and_the_directory_is_made(self):
+        self.make_dir("shared", 0o777)
+        c = self.connect()
+        self.assertReply(c, "MKD shared/sub", 257)
+        self.assertTrue(os.path.isdir(os.path.join(self.server.home, "shared", "sub")))
+        self.assertTrue(self.log_has("chown of a created file"), "the failed chown is not in the log")
+
+    def test_many_failed_chown_do_not_fill_the_log(self):
+        """The same message every time: the log writes it once and counts the others."""
+        self.make_dir("shared", 0o777)
+        c = self.connect()
+        for number in range(30):
+            self.assertEqual(c.upload(f"STOR shared/f{number}.txt", c.pasv(), b"x"), 226)
+        self.assertTrue(self.log_has("chown of a created file"))
+        time.sleep(1.5)
+        written = [line for line in self.server.log_folder_text().splitlines() if "chown of a created file" in line]
+        self.assertLessEqual(len(written), 3, f"{len(written)} lines for 30 identical failures")
+
+
 # ---------------------------------------------------------------------------------------
 def secondary_group():
     """Name of a group of the test user other than the group of the files it creates."""

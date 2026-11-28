@@ -176,7 +176,7 @@ class Session:
             self.command("PROT P")
             self.read()
             try:
-                data = tls_client_context().wrap_socket(data, server_hostname=HOST)
+                data = tls_client_context().wrap_socket(data, server_hostname=HOST, session=self.sock.session)
             except (OSError, ssl.SSLError):
                 data.close()
                 return

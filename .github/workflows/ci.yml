@@ -1,0 +1,140 @@
+# Continuous integration for uFTP: build the variants, run the whole test suite, and run it again with the sanitizers.
+# The Makefile is the one of the repository: the variants are chosen on the make command line, as in the documentation.
+# Nothing here needs a secret, a certificate or a real account: the tests make their own (test/uftp_test_server.py).
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+
+jobs:
+  # The variants of the build. Every one must compile without warnings and pass the tests.
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default (OpenSSL, IPv6)
+            make: >-
+              ENABLE_OPENSSL_SUPPORT="-D OPENSSL_ENABLED"
+              LIBS="-lpthread -lssl -lcrypto"
+          - name: without OpenSSL
+            make: ""
+          - name: IPv4 only
+            make: >-
+              ENABLE_IPV6_SUPPORT=
+              ENABLE_OPENSSL_SUPPORT="-D OPENSSL_ENABLED"
+              LIBS="-lpthread -lssl -lcrypto"
+          - name: poll() instead of epoll()
+            make: >-
+              CFLAGSTEMP="-c -Wall -I. -D UFTP_USE_POLL"
+              ENABLE_OPENSSL_SUPPORT="-D OPENSSL_ENABLED"
+              LIBS="-lpthread -lssl -lcrypto"
+          - name: PAM
+            packages: libpam0g-dev
+            make: >-
+              ENABLE_PAM_SUPPORT="-D PAM_SUPPORT_ENABLED"
+              PAM_AUTH_LIB=-lpam
+              ENABLE_OPENSSL_SUPPORT="-D OPENSSL_ENABLED"
+              LIBS="-lpthread -lssl -lcrypto"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev openssl ${{ matrix.packages }}
+      - name: Build
+        run: |
+          mkdir -p build/modules
+          # a warning is a failure (the daemon.c ones of old are the only known and are not counted)
+          eval make ${{ matrix.make }} 2>&1 | tee build.log
+          test -x build/uFTP
+          if grep -E "warning:" build.log | grep -v "daemon.c"; then echo "::error::the build has warnings"; exit 1; fi
+      - name: Tests
+        env:
+          UFTP_BIN: build/uFTP
+        run: python3 test/run_tests.py
+
+  # The same tests on a build with the sanitizers: a memory error, a data race or an undefined behaviour is a failure.
+  sanitizers:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: AddressSanitizer + UBSan
+            flags: -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined
+            libs: -lpthread -lssl -lcrypto -fsanitize=address,undefined
+            env: ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0:quarantine_size_mb=0
+          - name: ThreadSanitizer
+            flags: -O1 -g -fno-omit-frame-pointer -fsanitize=thread
+            libs: -lpthread -lssl -lcrypto -fsanitize=thread
+            env: TSAN_OPTIONS=halt_on_error=0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev openssl
+      - name: Lower the address randomisation (ThreadSanitizer needs it on recent kernels)
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Build
+        run: |
+          mkdir -p build/modules
+          make CFLAGSTEMP="-c -Wall -I. ${{ matrix.flags }}" \
+               ENABLE_OPENSSL_SUPPORT="-D OPENSSL_ENABLED" \
+               LIBS="${{ matrix.libs }}"
+          test -x build/uFTP
+      - name: Tests
+        env:
+          UFTP_BIN: build/uFTP
+          UFTP_SCENARIO_PORT: "3735"
+        run: |
+          export ${{ matrix.env }}
+          python3 test/run_tests.py
+
+  # Random commands, many sessions at once, against a build with AddressSanitizer (one minute: the long runs are done before a release).
+  fuzz:
+    name: fuzz (one minute, AddressSanitizer)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev openssl
+      - name: Build
+        run: |
+          mkdir -p build/modules
+          make CFLAGSTEMP="-c -Wall -I. -O1 -g -fno-omit-frame-pointer -fsanitize=address" \
+               ENABLE_OPENSSL_SUPPORT="-D OPENSSL_ENABLED" \
+               LIBS="-lpthread -lssl -lcrypto -fsanitize=address"
+          test -x build/uFTP
+      - name: Fuzz
+        env:
+          UFTP_BIN: build/uFTP
+          ASAN_OPTIONS: detect_leaks=0:verify_asan_link_order=0
+        run: python3 test/fuzz_commands.py --seconds 60
+      - name: The commands of the failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failure
+          path: fuzz-failure-*.txt
+          if-no-files-found: ignore

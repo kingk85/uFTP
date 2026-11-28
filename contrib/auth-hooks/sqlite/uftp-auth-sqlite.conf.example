@@ -1,0 +1,2 @@
+# Settings of uftp-auth-sqlite (next to the script as <script name>.conf; keep it 0600)
+database = /etc/uftp/users.db

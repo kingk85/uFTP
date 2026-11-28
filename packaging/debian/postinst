@@ -1,0 +1,29 @@
+#!/bin/sh
+set -e
+
+case "${1:-}" in
+configure)
+    getent group uftp >/dev/null 2>&1 || addgroup --system uftp >/dev/null
+    getent passwd uftp >/dev/null 2>&1 ||
+        adduser --system --ingroup uftp --home /srv/ftp --no-create-home --shell /usr/sbin/nologin uftp >/dev/null
+    # folders that are there already are left as they are
+    [ -d /srv/ftp ] || install -d -m 0755 -o uftp -g uftp /srv/ftp
+    [ -d /etc/uftp/tls ] || install -d -m 0750 -o root -g uftp /etc/uftp/tls
+    chown root:uftp /etc/uftp/uftpd.cfg
+    chmod 0640 /etc/uftp/uftpd.cfg
+    # a server with TLS needs a certificate to start
+    if [ ! -e /etc/uftp/tls/cert.pem ] && [ ! -e /etc/uftp/tls/key.pem ] && command -v openssl >/dev/null 2>&1; then
+        (umask 027; openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj "/CN=$(hostname)" \
+            -keyout /etc/uftp/tls/key.pem -out /etc/uftp/tls/cert.pem >/dev/null 2>&1) || true
+        chown root:uftp /etc/uftp/tls/*.pem 2>/dev/null || true
+        chmod 0640 /etc/uftp/tls/*.pem 2>/dev/null || true
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        # an upgrade: the server that was running starts again; a first installation starts nothing
+        [ -z "${2:-}" ] || systemctl try-restart uftpserver.service >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+
+exit 0

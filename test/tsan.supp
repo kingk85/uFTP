@@ -1,0 +1,12 @@
+# ThreadSanitizer suppressions: TSAN_OPTIONS=suppressions=test/tsan.supp
+# After a pthread_cancel() that arrives inside an intercepted call (poll, pthread_cond_wait) ThreadSanitizer no longer sees the
+# mutexes of that thread: what its cleanup does with a mutex held is reported as a race. A correct program of ten lines does the same.
+race:^hashFind$
+race:^hashInsert$
+race:^hashRemove$
+race:^DYNMEM_IncreaseMemoryCounter$
+race:^DYNMEM_DecreaseMemoryCounter$
+# the options of LIST, written with conditionMutex held, which workerCleanup() takes first
+race:^giveCommandToDataWorker$
+# its atomic variables are ignored in the same way: the close of the connection after threadHasFinished
+race:^closeSocket$

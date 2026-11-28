@@ -28,10 +28,14 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include "library/doctor.h"
 #include "ftpServer.h"
+#include "library/configRead.h"
 #include "library/openSsl.h"
 
 #define HASH_PASSWORD_OPTION "--hash-password"
+#define CHECK_OPTION "--check"
+#define SPLIT_USERS_OPTION "--split-users"
 #define PASSWORD_INPUT_SIZE 256
 
 /* One line without the end of line. With a terminal the typed characters are not shown. */
@@ -56,6 +60,13 @@ static int readPasswordLine(const char *prompt, char *buffer, size_t size)
     {
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
         fputc('\n', stderr);
+    }
+
+    /* a longer one would be cut without a word, and the hash would be of another password */
+    if (ok && strchr(buffer, '\n') == NULL && strlen(buffer) == size - 1)
+    {
+        fprintf(stderr, "uFTP: the password is too long (at most %d characters)\n", (int)size - 2);
+        exit(1);
     }
 
     if (ok)
@@ -117,9 +128,49 @@ static int hashPasswordCommand(int argc, char **argv)
 
 int main(int argc, char** argv) 
 {
+    if (argc > 1 && strcmp(argv[1], SPLIT_USERS_OPTION) == 0)
+    {
+        return splitUsersCommand(argc, argv);
+    }
+
     if (argc > 1 && strcmp(argv[1], HASH_PASSWORD_OPTION) == 0)
     {
         return hashPasswordCommand(argc, argv);
+    }
+
+    if (argc > 1 && strcmp(argv[1], CHECK_OPTION) == 0)
+    {
+        if (argc > 3)
+        {
+            fprintf(stderr, "usage: %s %s [FILE]\n", argv[0], CHECK_OPTION);
+            return 2;
+        }
+        return doctorRun(argc > 2 ? argv[2] : NULL);
+    }
+
+    if (argc > 1 && strcmp(argv[1], "--version") == 0)
+    {
+        printf("uFTP %s\n", UFTP_SERVER_VERSION);
+        return 0;
+    }
+
+    if (argc > 1 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0))
+    {
+        printf("uFTP %s, an FTP and FTPS server\n\n"
+               "  %s                       start the server (" LOCAL_CONFIGURATION_FILENAME ", or "
+               DEFAULT_CONFIGURATION_FILENAME ")\n"
+               "  %s %s     make the hash of a password [--iterations N]\n"
+               "  %s %s       move the users to a file of their own [--apply] [--config FILE] [--users-file FILE]\n"
+               "  %s %s [FILE]             check the configuration, the ports, the certificate and the homes, without starting the server\n"
+               "  %s --version\n"
+               "  %s --help\n", UFTP_SERVER_VERSION, argv[0], argv[0], HASH_PASSWORD_OPTION, argv[0], SPLIT_USERS_OPTION, argv[0], CHECK_OPTION, argv[0], argv[0]);
+        return 0;
+    }
+
+    /* the server starts all the same, as it always did */
+    if (argc > 1)
+    {
+        fprintf(stderr, "uFTP: %s is not an option, it is ignored (see --help)\n", argv[1]);
     }
 
     runFtpServer();

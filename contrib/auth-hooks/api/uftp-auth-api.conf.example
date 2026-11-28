@@ -1,0 +1,4 @@
+# Settings of uftp-auth-api (keep it 0600: it holds a token)
+url = https://accounts.example.com/uftp/login
+token = change-me
+timeout = 3

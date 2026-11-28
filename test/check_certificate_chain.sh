@@ -28,7 +28,7 @@ printf "basicConstraints=critical,CA:TRUE\nkeyUsage=keyCertSign,cRLSign\n" > ca.
   openssl x509 -req -in leaf.csr -CA ica.pem -CAkey ica.key -CAcreateserial -out leaf.pem -days 2 &&
   cat leaf.pem ica.pem > fullchain.pem; } >/dev/null 2>&1 || { echo "ERROR: could not make the test certificates"; exit 2; }
 
-# a configuration of its own: ./uftpd.cfg is read first, /etc/uftpd.cfg is not used
+# a configuration of its own: ./uftpd.cfg is read first, /etc/uftp/uftpd.cfg is not used
 cat > uftpd.cfg <<EOF
 FTP_PORT = $PORT
 SINGLE_INSTANCE = false

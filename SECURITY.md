@@ -30,8 +30,8 @@ Please include:
 
 - Build with OpenSSL and use `FORCE_TLS = true` if the server is reachable from the Internet.
 - Start the server from a directory that other users cannot write to: `./uftpd.cfg` has the precedence over
-  `/etc/uftpd.cfg`.
-- Do not use the sample `uftpd.cfg` as it is: it has example users and a home directory of `/`.
+  `/etc/uftp/uftpd.cfg`.
+- Before starting the service, configure an account with a dedicated home directory and its own password.
 - Passwords can be written as hashes (`./uFTP --hash-password`).
 - The limits for connections, logins and free space (`MAX_CONNECTION_NUMBER_PER_IP`, `MAX_CONNECTION_RATE_PER_IP`,
   `MAX_CONNECTION_PER_ACCOUNT`, `MIN_FREE_SPACE_MB`) are described in the comments of `uftpd.cfg`.

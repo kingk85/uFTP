@@ -1,0 +1,3 @@
+# Settings of uftp-auth-mysql (keep it 0600)
+defaults_file = /etc/uftp/mysql.cnf
+command = /usr/bin/mysql

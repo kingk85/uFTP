@@ -12,8 +12,11 @@
 
 #include "ftpData.h"
 
-void loginCheck(char *name, char *password, loginDataType *login, DYNMEM_MemoryTable_DataType **memoryTable);
-int authenticateSystem(const char *username, const char *password);
+/* service: the PAM service that checks the password (PAM_SERVICE_NAME, /etc/pam.d/<service>) */
+void loginCheck(const char *service, char *name, char *password, loginDataType *login, DYNMEM_MemoryTable_DataType **memoryTable);
+int authenticateSystem(const char *service, const char *username, const char *password);
+/* the data of the system user, once the password is accepted: sets login->userLoggedIn */
+void loginFillFromSystemUser(char *name, loginDataType *login, DYNMEM_MemoryTable_DataType **memoryTable);
 #endif
 
 #endif /* LIBRARY_AUTH_H_ */

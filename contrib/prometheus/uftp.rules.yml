@@ -1,0 +1,20 @@
+groups:
+  - name: uftp
+    rules:
+      - alert: UFTPDown
+        expr: up{job="uftp"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "uFTP metrics endpoint is unreachable"
+          description: "Prometheus has not scraped {{ $labels.instance }} successfully for at least two minutes."
+
+      - alert: UFTPCertificateExpiresWithin30Days
+        expr: (uftp_tls_certificate_not_after_seconds - time()) < 2592000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "uFTP TLS certificate expires within 30 days"
+          description: "The certificate on {{ $labels.instance }} expires in less than 30 days."

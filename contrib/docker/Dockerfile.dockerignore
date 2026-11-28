@@ -1,0 +1,10 @@
+# Only what the build needs goes into the image (everything else of the folder stays out)
+*
+!Makefile
+!*.c
+!*.h
+!library/
+!controlChannel/
+!dataChannel/
+!tools/
+!contrib/docker/

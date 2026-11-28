@@ -27,11 +27,15 @@ OPTIMIZATION=-O3
 HEADERS=-I
 LIBPATH=./build/modules/
 BUILDFILES=start uFTP end
+OBJECT_TARGETS=daemon.o dynamicVectors.o openSsl.o auth.o configRead.o dynamicMemory.o errorHandling.o fileManagement.o signals.o connection.o addressTable.o control.o doctor.o networkList.o health.o ckeep.o log.o serverHelpers.o ftpCommandElaborate.o ftpData.o controlChannel.o dataChannel.o ftpServer.o
 LIBS=-lpthread
+
+.PHONY: all build-dirs start end clean
 
 ENABLE_LARGE_FILE_SUPPORT=
 #TO ENABLE THE LARGE FILE SUPPORT UNCOMMENT THE NEXT LINE
-ENABLE_LARGE_FILE_SUPPORT=-D LARGE_FILE_SUPPORT_ENABLED -D _LARGEFILE64_SOURCE
+#(on a 32 bit system without _FILE_OFFSET_BITS=64 a file over 2 GB is not seen, and a REST over 4 GB writes in the wrong place)
+ENABLE_LARGE_FILE_SUPPORT=-D LARGE_FILE_SUPPORT_ENABLED -D _LARGEFILE64_SOURCE -D _FILE_OFFSET_BITS=64
 
 ENABLE_OPENSSL_SUPPORT=
 #TO ENABLE OPENSSL SUPPORT UNCOMMENT NEXT 2 LINES
@@ -48,28 +52,32 @@ PAM_AUTH_LIB=
 #ENABLE_PAM_SUPPORT= -D PAM_SUPPORT_ENABLED
 #PAM_AUTH_LIB= -lpam
 
-CFLAGS=$(CFLAGSTEMP) $(ENABLE_LARGE_FILE_SUPPORT) $(ENABLE_OPENSSL_SUPPORT) $(ENABLE_IPV6_SUPPORT) $(ENABLE_PAM_SUPPORT) $(ENABLE_PRINTF)
+CFLAGS=$(CFLAGSTEMP) $(OPTIMIZATION) -I$(SOURCE_MODULES_PATH)ckeep/include $(ENABLE_LARGE_FILE_SUPPORT) $(ENABLE_OPENSSL_SUPPORT) $(ENABLE_IPV6_SUPPORT) $(ENABLE_PAM_SUPPORT) $(ENABLE_PRINTF)
 
 all: $(BUILDFILES)
 
-start:
+build-dirs:
+	@mkdir -p $(OUTPATH) $(LIBPATH)
+
+start: build-dirs
 	@echo Compiler: $(CC)
 	@echo Output Directory: $(OUTPATH)
 	@echo CGI FILES: $(BUILDFILES)
-	@rm -rf $(LIBPATH)*.o $(OUTPATH)uFTP
-	@echo "Clean ok"
+	@echo "Output directories ready"
 
 end:
 	@echo Build process end
 
 uFTP: uFTP.c fileManagement.o configRead.o ftpCommandElaborate.o \
     ftpData.o ftpServer.o daemon.o signals.o connection.o openSsl.o \
-	dynamicMemory.o errorHandling.o auth.o log.o controlChannel.o dataChannel.o serverHelpers.o
-	@$(CC) $(ENABLE_LARGE_FILE_SUPPORT) $(ENABLE_OPENSSL_SUPPORT) uFTP.c \
+	dynamicMemory.o errorHandling.o auth.o log.o controlChannel.o dataChannel.o serverHelpers.o \
+	addressTable.o networkList.o health.o doctor.o control.o uftpctl ckeep.o | build-dirs
+	@$(CC) -fPIE $(ENABLE_LARGE_FILE_SUPPORT) $(ENABLE_OPENSSL_SUPPORT) uFTP.c \
 	$(LIBPATH)dynamicVectors.o $(LIBPATH)fileManagement.o $(LIBPATH)configRead.o \
 	$(LIBPATH)ftpCommandElaborate.o $(LIBPATH)ftpData.o $(LIBPATH)ftpServer.o $(LIBPATH)daemon.o $(LIBPATH)signals.o \
 	$(LIBPATH)connection.o $(LIBPATH)openSsl.o $(LIBPATH)dynamicMemory.o $(LIBPATH)errorHandling.o $(LIBPATH)auth.o \
 	$(LIBPATH)log.o $(LIBPATH)controlChannel.o  $(LIBPATH)dataChannel.o $(LIBPATH)serverHelpers.o \
+	$(LIBPATH)addressTable.o $(LIBPATH)networkList.o $(LIBPATH)health.o $(LIBPATH)doctor.o $(LIBPATH)control.o $(LIBPATH)ckeepAlloc.o $(LIBPATH)ckeepHash.o $(LIBPATH)ckeepList.o $(LIBPATH)ckeepMap.o $(LIBPATH)ckeepLru.o \
 	-o $(OUTPATH)uFTP $(LIBS) $(PAM_AUTH_LIB) $(ENDFLAG)
 
 daemon.o:
@@ -101,6 +109,34 @@ signals.o:
 
 connection.o: log.o
 	@$(CC) $(CFLAGS) $(SOURCE_MODULES_PATH)connection.c -o $(LIBPATH)connection.o
+
+addressTable.o:
+	@$(CC) $(CFLAGS) $(SOURCE_MODULES_PATH)addressTable.c -o $(LIBPATH)addressTable.o
+
+control.o:
+	@$(CC) $(CFLAGS) $(SOURCE_MODULES_PATH)control.c -o $(LIBPATH)control.o
+
+uftpctl:
+	@$(CC) -Wall -O2 -fPIE $(ENABLE_OPENSSL_SUPPORT) tools/uftpctl.c -o $(OUTPATH)uftpctl $(LIBS) $(ENDFLAG)
+
+$(OBJECT_TARGETS) uftpctl: | build-dirs
+
+doctor.o:
+	@$(CC) $(CFLAGS) $(SOURCE_MODULES_PATH)doctor.c -o $(LIBPATH)doctor.o
+
+networkList.o:
+	@$(CC) $(CFLAGS) $(SOURCE_MODULES_PATH)networkList.c -o $(LIBPATH)networkList.o
+
+health.o:
+	@$(CC) $(CFLAGS) $(SOURCE_MODULES_PATH)health.c -o $(LIBPATH)health.o
+
+# from the library ckeep, see library/ckeep/README.md
+ckeep.o:
+	@$(CC) $(CFLAGS) $(SOURCE_MODULES_PATH)ckeep/src/alloc.c -o $(LIBPATH)ckeepAlloc.o
+	@$(CC) $(CFLAGS) $(SOURCE_MODULES_PATH)ckeep/src/hash.c -o $(LIBPATH)ckeepHash.o
+	@$(CC) $(CFLAGS) $(SOURCE_MODULES_PATH)ckeep/src/list.c -o $(LIBPATH)ckeepList.o
+	@$(CC) $(CFLAGS) $(SOURCE_MODULES_PATH)ckeep/src/map.c -o $(LIBPATH)ckeepMap.o
+	@$(CC) $(CFLAGS) $(SOURCE_MODULES_PATH)ckeep/src/lru.c -o $(LIBPATH)ckeepLru.o
 
 log.o:
 	@$(CC) $(CFLAGS) $(SOURCE_MODULES_PATH)log.c -o $(LIBPATH)log.o

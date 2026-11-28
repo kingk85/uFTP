@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -37,6 +38,7 @@
 #include <limits.h>
 
 #include "fileManagement.h"
+#include "log.h"
 #include "dynamicVectors.h"
 #include "dynamicMemory.h"
 #include "../debugHelper.h"
@@ -52,10 +54,10 @@ static time_t convertToUTC(time_t inputTime);
 
 time_t convertToUTC(time_t inputTime) 
 {
-    struct tm *utc_tm;
+    struct tm utc_tm;         /* gmtime() has one for all the threads */
     time_t utc_time;
-    utc_tm = gmtime(&inputTime);
-    utc_time = mktime(utc_tm);
+    gmtime_r(&inputTime, &utc_tm);
+    utc_time = mktime(&utc_tm);
 
     //my_printf("\nLocal time: %ld", inputTime);
     //my_printf("\nutc_time time: %ld", utc_time);
@@ -181,7 +183,7 @@ int FILE_IsLink( char* path)
 {
   struct stat statbuf;
   if (lstat(path, &statbuf) == -1) {
-    perror("lstat");
+    LOGF("%slstat of %s failed: %s", LOG_DEBUG_PREFIX, path, strerror(errno));   /* a file that went away: not for stderr */
     return -1; // Error
   }
   return S_ISLNK(statbuf.st_mode);
@@ -215,6 +217,53 @@ int FILE_IsFile(const char *TheFileName, int checkExist)
           fclose(TheFile);
           return 1;
       }
+
+    return 0;
+}
+
+#ifndef O_LARGEFILE
+#define O_LARGEFILE 0
+#endif
+
+FILE *FILE_CreateWithMask(const char *path, int mask, const char *mode)
+{
+    FILE *file;
+    int fd;
+
+    if (mask < 0)
+        return NULL;
+
+    fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_LARGEFILE | (mode[0] == 'a' ? O_APPEND : 0), (mode_t)(0666 & ~mask));
+    if (fd < 0)
+        return NULL;
+
+    (void)!fchmod(fd, (mode_t)(0666 & ~mask));       /* the umask of the process may have taken some */
+    file = fdopen(fd, mode);
+    if (file == NULL)
+        close(fd);
+
+    return file;
+}
+
+int FILE_MakeDirectory(const char *path, int mask)
+{
+    struct stat info;
+    int fd;
+
+    if (mask < 0)
+        return mkdir(path, S_IRWXU | S_IRWXG | S_IRWXO);
+
+    if (mkdir(path, (mode_t)(0777 & ~mask)) != 0)
+        return -1;
+
+    /* as above, and the set-group-ID bit that comes from the directory above stays */
+    fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0)
+    {
+        if (fstat(fd, &info) == 0)
+            (void)!fchmod(fd, (mode_t)((info.st_mode & 07000) | (mode_t)(0777 & ~mask)));
+        close(fd);
+    }
 
     return 0;
 }
@@ -358,7 +407,7 @@ int FILE_GetStringFromFile(char * filename, char **file_content, DYNMEM_MemoryTa
 
     if (FILE_IsFile(filename, 1) == 0)
     {
-        return 0;
+        return -1;
     }
 
 
@@ -373,7 +422,7 @@ int FILE_GetStringFromFile(char * filename, char **file_content, DYNMEM_MemoryTa
 
     if (file == NULL)
     {
-        return 0;          /* it used to be fclose(NULL) */
+        return -1;         /* it used to be fclose(NULL) */
     }
 
     file_size = FILE_GetFileSize(file);
@@ -381,13 +430,19 @@ int FILE_GetStringFromFile(char * filename, char **file_content, DYNMEM_MemoryTa
     count = 0;
     *file_content  = (char *) DYNMEM_malloc((file_size * sizeof(char) + 100), memoryTable, "getstringfromfile");
 
-    while ((c = fgetc(file)) != EOF)
+    /* not past the size that was measured: the file can grow while it is read (the buffer is 100 bytes longer) */
+    while (count < file_size && (c = fgetc(file)) != EOF)
     {
         (*file_content)[count++] = (char) c;
     }
     (*file_content)[count] = '\0';
 
-
+    if (ferror(file))
+    {
+        DYNMEM_free(*file_content, memoryTable);
+        *file_content = NULL;
+        count = -1;        /* not an empty file */
+    }
 
     fclose(file);
 
@@ -473,6 +528,12 @@ int checkParentDirectoryPermissions(char *fileName, int uid, int gid)
 			theFileName[theFileNameLen++] = fileName[i];
 	}
 
+	/* the parent of "/file" is the root (an empty path can not be examined) */
+	if (theParentLen == 0 && fileName[0] == '/')
+	{
+		theFileName[0] = '/';
+	}
+
 	//my_printf ("\n checking parent permissions on : %s", theFileName);
 	return checkUserFilePermissions(theFileName, uid, gid);
 }
@@ -514,7 +575,9 @@ int FILE_FreeSpaceIsBelow(const char *path, long long int minimumBytes)
 int checkUserFilePermissions(char *fileName, int uid, int gid)
 {
 
-	if (uid == 0 || gid == 0)
+	/* root is the user 0 (the value of an account without a configured owner, too). The group 0 is a group like the others: it used to be
+	   enough for full access. */
+	if (uid == 0)
 	{
 		//my_printf("\n User is root");
 		return FILE_PERMISSION_RW;
@@ -526,27 +589,34 @@ int checkUserFilePermissions(char *fileName, int uid, int gid)
 
     if ((returnCode = stat(fileName, &info)) == -1)
     {
-    	return -1;
+    	/* What can not be examined gives no permission. It was -1, which has all the bits set: the callers
+    	   that look at one bit took it for "allowed". */
+    	return FILE_PERMISSION_NO_RW;
     }
 
-    if (info.st_uid == uid ||
-		info.st_gid == gid)
+    /* The rule of the system, one class only: the owner of the file has full access (it could change
+       the mode); somebody who is not the owner but has the group of the file gets the GROUP bits; the others
+       get the other bits. It used to be "same uid OR same gid" = full access: a 0600 file could be read, and
+       a 0640 file written, by everybody who had the group. */
+    if (info.st_uid == uid)
     {
-		//my_printf("\n User is owner");
-    	filePermissions = FILE_PERMISSION_RW;
+        filePermissions = FILE_PERMISSION_RW;
     }
     else
     {
         mode_t perm = info.st_mode;
-    	if (perm & S_IROTH){
-    		//my_printf("\nfile can be readen");
-    		filePermissions |= FILE_PERMISSION_R;
-    	}
+        mode_t readBit = (info.st_gid == gid) ? S_IRGRP : S_IROTH;
+        mode_t writeBit = (info.st_gid == gid) ? S_IWGRP : S_IWOTH;
 
-    	if (perm & S_IWOTH){
-    		//my_printf("\nfile can be written");
-    		filePermissions |= FILE_PERMISSION_W;
-    	}
+        if (perm & readBit)
+        {
+            filePermissions |= FILE_PERMISSION_R;
+        }
+
+        if (perm & writeBit)
+        {
+            filePermissions |= FILE_PERMISSION_W;
+        }
     }
 
     return filePermissions;
@@ -734,10 +804,20 @@ int FILE_LockFile(int fd)
     return(fcntl(fd, F_SETLK, &fl));
 }
 
+/* 1 if the file now belongs to uid:gid, 0 if the chown failed (and the log says why: it used to say nothing, and
+   the upload was answered 226 with the file left to the owner of the uFTP process). chown needs privileges: a
+   uFTP that does not run as root can not give files to another owner. The message has no file name, so a
+   thousand uploads write it once and count the others (the log groups identical lines). */
 int FILE_doChownFromUidGid(const char *file_path, uid_t uid, gid_t gid)
 {
     if (chown(file_path, uid, gid) == -1)
     {
+        int chownError = errno;
+
+        LOGF(LOG_ERROR_PREFIX "chown of a created file to uid %u gid %u failed: %s%s",
+             (unsigned int)uid, (unsigned int)gid, strerror(chownError),
+             (geteuid() != 0) ? " (uFTP does not run as root)" : "");
+        errno = chownError;
         return 0;
     }
 

@@ -841,6 +841,7 @@ class LogTests(unittest.TestCase):
     def open_the_only_connection(self):
         """The one connection allowed per address. The server frees the slot of a closed
         connection (e.g. the probe made at startup) at its next loop, so retry briefly."""
+        self.refused_before = 0                      # each of them is a line of the log too
         deadline = time.monotonic() + 3
         while True:
             sock = socket.create_connection((HOST, PORT), timeout=5)
@@ -849,6 +850,7 @@ class LogTests(unittest.TestCase):
             sock.close()
             if time.monotonic() > deadline:
                 self.fail("the server keeps refusing the first connection")
+            self.refused_before += 1
             time.sleep(0.2)
 
     def refuse_connections(self, count):
@@ -888,7 +890,7 @@ class LogTests(unittest.TestCase):
             if len(lines) == 2:
                 break
         self.assertEqual(len(lines), 2, lines)
-        self.assertIn("(199 more times in the last 10 s, grouped)", lines[1])
+        self.assertIn("(%d more times in the last 10 s, grouped)" % (199 + self.refused_before), lines[1])
 
     def test_log_folder_that_can_not_be_written(self):
         server = self.start(LOG_FOLDER="{workdir}/missing/")
@@ -1009,7 +1011,8 @@ class DiagnosticLogTests(unittest.TestCase):
         self.assertGreater(len(stack), 2, log)
 
     def test_sigterm_is_logged(self):
-        server = self.start()
+        # SHUTDOWN_GRACE_SECONDS = 0 is the behaviour of 4.3.0 and before: stop at once, by the signal (the orderly stop is in test_orderly_stop.py)
+        server = self.start(SHUTDOWN_GRACE_SECONDS=0)
         os.kill(server.process.pid, signal.SIGTERM)
         self.assertEqual(server.process.wait(5), -signal.SIGTERM)
         self.wait_for_log(server, "[INFO] uFTP stopped by SIGTERM (15)")
@@ -1063,6 +1066,32 @@ class DiagnosticLogTests(unittest.TestCase):
         self.assertNotEqual(status, 0)
         self.assertIn("[FATAL] TLS setup failed: certificate file not found (CERTIFICATE_PATH): "
                       f"{server.workdir}/missing.pem", server.log_folder_text())
+
+    def test_fatal_error_also_goes_to_stderr_when_the_log_is_on(self):
+        """With the log on, a fatal error at startup was written only to the log file: a service or a
+        container that stops at once (journalctl, docker logs) showed nothing. It is also on stderr."""
+        self.occupy_the_port()
+        server = self.make_server()
+        self.assertEqual(server.run_until_exit(check_port=False), 1)
+        self.assertIn(f"[FATAL] Can not listen on port {PORT}", server.log_folder_text())    # the file, as before
+        self.assertIn(f"[FATAL] Can not listen on port {PORT}", server.read_log())           # and stderr
+
+    def test_missing_certificate_is_also_on_stderr_when_the_log_is_on(self):
+        server = self.make_server(CERTIFICATE_PATH="{workdir}/missing.pem")
+        try:
+            status = server.run_until_exit(timeout=2)
+        except subprocess.TimeoutExpired:
+            raise unittest.SkipTest("uFTP was built without OpenSSL support")
+        self.assertNotEqual(status, 0)
+        self.assertIn("[FATAL] TLS setup failed: certificate file not found (CERTIFICATE_PATH): "
+                      f"{server.workdir}/missing.pem", server.read_log())
+
+    def test_a_fatal_error_with_the_log_off_is_written_once(self):
+        """The log is off: stderr already had it. It must not appear twice."""
+        self.occupy_the_port()
+        server = self.make_server(MAXIMUM_LOG_FILES=0)
+        self.assertEqual(server.run_until_exit(check_port=False), 1)
+        self.assertEqual(server.read_log().count(f"[FATAL] Can not listen on port {PORT}"), 1)
 
     def test_owner_that_does_not_exist_means_root_and_is_reported(self):
         """USER_NAME_OWNER/GROUP_NAME_OWNER that do not exist: by design the user operates
@@ -1212,7 +1241,7 @@ class AccessLogTests(unittest.TestCase):
         # the same control session must still be able to transfer
         data = c.pasv()
         self.assertEqual(c.cmd("STOR after-abort.txt")[0], 150)
-        data = tls_client_context().wrap_socket(data, server_hostname=HOST)
+        data = c.data_tls(raw=data)
         data.sendall(b"still here")
         data.unwrap().close()
         self.assertEqual(c.read_reply()[0], 226)
@@ -1266,10 +1295,10 @@ class AccessLogTests(unittest.TestCase):
 
     def tls_session(self, server):
         c = self.connect(server, login=False)
-        if c.cmd("AUTH TLS")[0] != 234:
-            raise unittest.SkipTest("uFTP was built without OpenSSL support")
-        c.sock = tls_client_context().wrap_socket(c.sock, server_hostname=HOST)
-        c.file = c.sock.makefile("rb")
+        try:
+            c.start_tls()
+        except AssertionError as e:
+            raise unittest.SkipTest("uFTP was built without OpenSSL support: %s" % e)
         c.login()
         self.assertEqual(c.cmd("PBSZ 0")[0], 200)
         self.assertEqual(c.cmd("PROT P")[0], 200)
@@ -1278,7 +1307,7 @@ class AccessLogTests(unittest.TestCase):
     def tls_upload(self, c, name, size):
         data = c.pasv()
         self.assertEqual(c.cmd(f"STOR {name}")[0], 150)
-        data = tls_client_context().wrap_socket(data, server_hostname=HOST)
+        data = c.data_tls(raw=data)
         data.sendall(b"z" * size)
         return data
 
@@ -1560,8 +1589,13 @@ class TlsWaitTests(unittest.TestCase):
             self.assertEqual(c.cmd("PROT P")[0], 200)
         return c
 
-    def tls_data(self, raw, **options):
-        data = tls_client_context().wrap_socket(raw, server_hostname=HOST, **options)
+    def tls_data(self, raw, client=None, **options):
+        context = tls_client_context()
+        if client is not None:
+            context = getattr(client, "tls_context", None) or context
+            if "session" not in options:
+                options["session"] = getattr(client.sock, "session", None)
+        data = context.wrap_socket(raw, server_hostname=HOST, **options)
         self.addCleanup(data.close)
         return data
 
@@ -1612,7 +1646,7 @@ class TlsWaitTests(unittest.TestCase):
             c = self.control()
             raw = c.pasv()
             self.assertEqual(c.cmd("RETR big.bin")[0], 150)
-            data = self.tls_data(raw)
+            data = self.tls_data(raw, c)
             data.recv(1000)                          # then nothing is read or answered
             latencies = []
             watcher = threading.Thread(target=lambda: latencies.extend(self.noop_latencies(2)))
@@ -1631,7 +1665,7 @@ class TlsWaitTests(unittest.TestCase):
         for attempt in range(3):
             raw = c.pasv()
             self.assertEqual(c.cmd("RETR small.txt")[0], 150)
-            data = self.tls_data(raw)
+            data = self.tls_data(raw, c)
             self.assertEqual(data.recv(100), b"0123456789")     # no closure alert sent back
             time.sleep(0.2)
             c.send("PASV")
@@ -1720,7 +1754,7 @@ class TlsWaitTests(unittest.TestCase):
         for attempt in range(3):
             raw = c.pasv()
             self.assertEqual(c.cmd("RETR small.txt")[0], 150)
-            data = self.tls_data(raw)
+            data = self.tls_data(raw, c)
             received = b""
             while True:
                 chunk = data.recv(4096)
@@ -1750,7 +1784,7 @@ class TlsWaitTests(unittest.TestCase):
 
         data = c.pasv()                                    # the same session can transfer again
         self.assertEqual(c.cmd("RETR small.txt")[0], 150)
-        data = self.tls_data(data)
+        data = self.tls_data(data, c)
         self.assertEqual(data.recv(100), b"0123456789")
         data.close()
         self.assertEqual(c.read_reply()[0], 226)
@@ -1762,7 +1796,7 @@ class TlsWaitTests(unittest.TestCase):
         raw = c.pasv()
         self.assertEqual(c.cmd("RETR small.txt")[0], 150)
         time.sleep(7)
-        data = self.tls_data(raw)
+        data = self.tls_data(raw, c)
         self.assertEqual(data.recv(100), b"0123456789")
         data.close()
         self.assertEqual(c.read_reply()[0], 226)
@@ -1772,7 +1806,7 @@ class TlsWaitTests(unittest.TestCase):
         c = self.control()
         raw = c.pasv()
         self.assertEqual(c.cmd("RETR big.bin")[0], 150)
-        data = self.tls_data(raw, suppress_ragged_eofs=False)    # a missing closure raises SSLEOFError
+        data = self.tls_data(raw, c, suppress_ragged_eofs=False)    # a missing closure raises SSLEOFError
         received = 0
         while True:
             chunk = data.recv(65536)
@@ -1788,7 +1822,7 @@ class TlsWaitTests(unittest.TestCase):
         c = self.control()
         raw = c.pasv()
         self.assertEqual(c.cmd("RETR big.bin")[0], 150)
-        data = self.tls_data(raw)
+        data = self.tls_data(raw, c)
         data.settimeout(20)
         received = len(data.recv(65536))
         time.sleep(7)
@@ -2172,13 +2206,13 @@ class TransferLatencyTests(unittest.TestCase):
         c.login(server.user, server.password)
         self.assertEqual(c.cmd("PBSZ 0")[0], 200)
         self.assertEqual(c.cmd("PROT P")[0], 200)
-        context = tls_client_context()
+        context = c.tls_context
         times = []
         for _ in range(15):
             raw = c.pasv()
             c.cmd("LIST")
             t = time.perf_counter()
-            data = context.wrap_socket(raw, server_hostname=HOST)
+            data = c.data_tls(raw=raw, context=context)
             while data.recv(65536):
                 pass
             data.close()
@@ -2453,7 +2487,8 @@ class SignalTests(unittest.TestCase):
     def test_sigint_stops_the_server_with_status_0_and_logs_it(self):
         """The handler of SIGINT only logs and leaves with _exit(0): it used to call the allocator and exit(), which are not
         safe inside a signal handler (a deadlock if the signal came while the allocator was in use, not provocable on demand)."""
-        server = UFTPTestServer(port=PORT, idle_timeout=30, extra_config={"MAXIMUM_LOG_FILES": 5})
+        # SHUTDOWN_GRACE_SECONDS = 0: stop at once, as before (the orderly stop is in test_orderly_stop.py)
+        server = UFTPTestServer(port=PORT, idle_timeout=30, extra_config={"MAXIMUM_LOG_FILES": 5, "SHUTDOWN_GRACE_SECONDS": 0})
         server.start()
         self.addCleanup(server.stop)
         c = FtpControl(PORT, server.user, server.password, timeout=10)

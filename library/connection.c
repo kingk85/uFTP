@@ -23,6 +23,7 @@
  */
 
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -40,11 +41,15 @@
 #include <poll.h>
 #include <stdarg.h>
 
+#include "health.h"
 #include "../debugHelper.h"
 #include "../ftpData.h"
 #include "connection.h"
+#include "serverHelpers.h"
+#include "signals.h"
 #include "openSsl.h"
 #include "addressKey.h"
+#include "addressTable.h"
 #include "log.h"
 
 #include "debug_defines.h"
@@ -110,8 +115,10 @@ void logTlsHandshakeFailure(ftpDataType *ftpData, int clientId, int sslError)
 
 void setCloseReason(ftpDataType *ftpData, int clientId, const char *reason)
 {
-    if (ftpData->clients[clientId].closeReason == NULL)
-        ftpData->clients[clientId].closeReason = reason;
+    const char *none = NULL;
+
+    /* the first reason stays: this is called by the control thread and by the data worker */
+    (void)atomic_compare_exchange_strong(&ftpData->clients[clientId].closeReason, &none, reason);
 }
 
 void markClientForClosing(ftpDataType *ftpData, int clientId, const char *reason)
@@ -415,7 +422,7 @@ int dataWriteTimeoutMs(ftpDataType *ftpData)
    block) or -1. */
 static ssize_t writeDataChannelBuffer(ftpDataType *ftpData, int clientId, const char *buffer, int length)
 {
-    if (ftpData->clients[clientId].dataChannelIsTls != 1)
+    if (ftpData->clients[clientId].workerData.dataIsTls != 1)
     {
         ssize_t total = 0;
 
@@ -426,6 +433,8 @@ static ssize_t writeDataChannelBuffer(ftpDataType *ftpData, int clientId, const 
             if (written > 0)
             {
                 total += written;
+                /* a long listing to a slow client is not idle */
+                ftpData->clients[clientId].lastActivityTimeStamp = (int)time(NULL);
                 continue;
             }
             if (written < 0 && errno == EINTR)
@@ -542,10 +551,42 @@ int socketWorkerPrintf(ftpDataType * ftpData, int clientId, const char *__restri
 	return bytesWritten;
 }
 
+/* The worker of a data connection is stopped with pthread_cancel (a new PORT/PASV, ABOR, QUIT) and connect()
+   is a cancellation point: a socket created here and not yet known to anybody was lost when the worker was stopped while
+   connecting. The descriptor is put in the data of the worker (descriptorSlot) as soon as it exists, with the
+   cancellation disabled, so the cleanup of the worker closes it; the failure paths close it the same way. */
+static int socketForTheWorker(int family, volatile int *descriptorSlot)
+{
+    int previousCancelState;
+    int sockfd;
+
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previousCancelState);
+    sockfd = socket(family, SOCK_STREAM, 0);
+    if (sockfd >= 0 && descriptorSlot != NULL)
+    {
+        *descriptorSlot = sockfd;
+    }
+    pthread_setcancelstate(previousCancelState, NULL);
+    return sockfd;
+}
+
+static void closeSocketOfTheWorker(int sockfd, volatile int *descriptorSlot)
+{
+    int previousCancelState;
+
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previousCancelState);
+    if (descriptorSlot != NULL)
+    {
+        *descriptorSlot = -1;
+    }
+    close(sockfd);
+    pthread_setcancelstate(previousCancelState, NULL);
+}
+
 /* Return the higher socket available*/
 #ifdef IPV6_ENABLED
 
-int isPortInUse(int port) {
+static int portIsInUse(int port) {
     int sockfd;
     struct sockaddr_in6 addr;
 
@@ -606,17 +647,6 @@ int createSocket(ftpDataType * ftpData)
 	}
 #endif
 
-reuse = 1;
-#ifdef SO_REUSEPORT
-    if (setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, (const char*)&reuse, sizeof(reuse)) < 0) 
-	{
-		perror("setsockopt(SO_REUSEADDR) failed");
-		my_printfError("setsockopt(SO_REUSEADDR) failed");
-		LOG_ERROR("setsocket error");
-	}
-#endif
-
-
 	memset(&serveraddr, 0, sizeof(serveraddr));
 	serveraddr.sin6_family = AF_INET6;
 	serveraddr.sin6_port   = htons(ftpData->ftpParameters.port);
@@ -644,14 +674,14 @@ reuse = 1;
   return sock;
 }
 
-int createPassiveSocket(int port)
+int createPassiveSocket(int port, volatile int *descriptorSlot)
 {
     int sock, returnCode;
     struct sockaddr_in6 serveraddr;
     int max_retries = 12;       // number of bind retries
     int retry_delay_sec = 1;   // delay between retries
 
-    if ((sock = socket(AF_INET6, SOCK_STREAM, 0)) < 0)
+    if ((sock = socketForTheWorker(AF_INET6, descriptorSlot)) < 0)
     {
         perror("socket() failed");
         LOG_ERROR("socket failed");
@@ -673,14 +703,7 @@ int createPassiveSocket(int port)
     }
 #endif
 
-#ifdef SO_REUSEPORT
-    if (setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, (const char*)&reuse, sizeof(reuse)) < 0)
-    {
-        perror("setsockopt(SO_REUSEPORT) failed");
-        my_printfError("setsockopt(SO_REUSEPORT) failed");
-        LOG_ERROR("setsocketerror");
-    }
-#endif
+    /* not SO_REUSEPORT: two clients that chose the same port at the same moment would share its connections */
 
     // Retry bind if fails with EADDRINUSE
     for (int i = 0; i < max_retries; i++)
@@ -689,7 +712,7 @@ int createPassiveSocket(int port)
         if (returnCode == 0)
 		{
 			if(i > 0)
-				printf("\n Success After: %d attempts", i);
+				LOGF("%sbind succeeded after %d attempts", LOG_INFO_PREFIX, i);
 			break;
 		}
 
@@ -703,7 +726,7 @@ int createPassiveSocket(int port)
             // Other bind errors: fail immediately
             perror("bind() failed");
             LOG_ERROR("bind failed");
-            close(sock);
+            closeSocketOfTheWorker(sock, descriptorSlot);
             return -1;
         }
     }
@@ -712,7 +735,7 @@ int createPassiveSocket(int port)
     {
         my_printf("Bind failed after %d retries, errno=%d\n", max_retries, errno);
 		LOGF("%sBind failed after %d retries, errno=%d\n", LOG_ERROR_PREFIX, max_retries, errno);
-        close(sock);
+        closeSocketOfTheWorker(sock, descriptorSlot);
         return -1;
     }
 
@@ -723,7 +746,7 @@ int createPassiveSocket(int port)
         LOG_ERROR("listen failed");
         my_printf("\nCould not listen %d errno = %d", sock, errno);
         if (sock != -1)
-            close(sock);
+            closeSocketOfTheWorker(sock, descriptorSlot);
         return -1;
     }
 
@@ -732,7 +755,7 @@ int createPassiveSocket(int port)
 
 #else
 
-int isPortInUse(int port) {
+static int portIsInUse(int port) {
     int sockfd;
     struct sockaddr_in addr;
 
@@ -795,14 +818,6 @@ int createSocket(ftpDataType * ftpData)
 
 #endif
 
-#ifdef SO_REUSEPORT
-    if (setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, (const char*)&reuse, sizeof(reuse)) < 0) 
-	{
-		perror("setsockopt(SO_REUSEADDR) failed");
-		my_printfError("setsockopt(SO_REUSEADDR) failed");
-		LOG_ERROR("setsocket error");
-	}
-#endif
   //Bind socket
   errorCode = bind(sock,(struct sockaddr*) &temp,sizeof(temp));
   if (errorCode == -1)
@@ -826,14 +841,14 @@ int createSocket(ftpDataType * ftpData)
   return sock;
 }
 
-int createPassiveSocket(int port)
+int createPassiveSocket(int port, volatile int *descriptorSlot)
 {
     int sock, returnCode;
     struct sockaddr_in serveraddr;
     int max_retries = 12;       // number of bind retries
     int retry_delay_sec = 1;    // delay between retries
 
-    if ((sock = socket(AF_INET, SOCK_STREAM, 0)) < 0)
+    if ((sock = socketForTheWorker(AF_INET, descriptorSlot)) < 0)
     {
         perror("socket() failed");
         LOG_ERROR("socket failed");
@@ -855,14 +870,7 @@ int createPassiveSocket(int port)
     }
 #endif
 
-#ifdef SO_REUSEPORT
-    if (setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, (const char*)&reuse, sizeof(reuse)) < 0)
-    {
-        perror("setsockopt(SO_REUSEPORT) failed");
-        my_printfError("setsockopt(SO_REUSEPORT) failed");
-        LOG_ERROR("setsocketerror");
-    }
-#endif
+    /* not SO_REUSEPORT: two clients that chose the same port at the same moment would share its connections */
 
     // Retry bind if it fails with EADDRINUSE
     for (int i = 0; i < max_retries; i++)
@@ -871,7 +879,7 @@ int createPassiveSocket(int port)
         if (returnCode == 0)
         {
             if (i > 0)
-                printf("\n Success After: %d attempts", i);
+                LOGF("%sbind succeeded after %d attempts", LOG_INFO_PREFIX, i);
             break;
         }
 
@@ -884,7 +892,7 @@ int createPassiveSocket(int port)
         {
             perror("bind() failed");
             LOG_ERROR("bind failed");
-            close(sock);
+            closeSocketOfTheWorker(sock, descriptorSlot);
             return -1;
         }
     }
@@ -893,7 +901,7 @@ int createPassiveSocket(int port)
     {
         my_printf("bind failed after %d retries, errno=%d\n", max_retries, errno);
         LOGF("%sbind failed after %d retries, errno=%d\n", LOG_ERROR_PREFIX, max_retries, errno);
-        close(sock);
+        closeSocketOfTheWorker(sock, descriptorSlot);
         return -1;
     }
 
@@ -903,7 +911,7 @@ int createPassiveSocket(int port)
     {
         LOG_ERROR("listen failed");
         my_printf("\nCould not listen %d errno = %d", sock, errno);
-        close(sock);
+        closeSocketOfTheWorker(sock, descriptorSlot);
         return -1;
     }
 
@@ -911,38 +919,6 @@ int createPassiveSocket(int port)
 }
 
 #endif
-
-/* The worker of an active mode data connection is stopped with pthread_cancel (a new PORT/PASV, ABOR, QUIT) and connect()
-   is a cancellation point: a socket created here and not yet known to anybody was lost when the worker was stopped while
-   connecting. The descriptor is put in the data of the worker (descriptorSlot) as soon as it exists, with the
-   cancellation disabled, so the cleanup of the worker closes it; the failure paths close it the same way. */
-static int socketForTheWorker(int family, volatile int *descriptorSlot)
-{
-    int previousCancelState;
-    int sockfd;
-
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previousCancelState);
-    sockfd = socket(family, SOCK_STREAM, 0);
-    if (sockfd >= 0 && descriptorSlot != NULL)
-    {
-        *descriptorSlot = sockfd;
-    }
-    pthread_setcancelstate(previousCancelState, NULL);
-    return sockfd;
-}
-
-static void closeSocketOfTheWorker(int sockfd, volatile int *descriptorSlot)
-{
-    int previousCancelState;
-
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previousCancelState);
-    if (descriptorSlot != NULL)
-    {
-        *descriptorSlot = -1;
-    }
-    close(sockfd);
-    pthread_setcancelstate(previousCancelState, NULL);
-}
 
 #ifdef IPV6_ENABLED
 int createActiveSocketV6(int port, char *ipAddress, volatile int *descriptorSlot)
@@ -1006,6 +982,20 @@ int createActiveSocketV6(int port, char *ipAddress, volatile int *descriptorSlot
   return sockfd;
 }
 #endif
+
+/* Called by the data worker. Its stop (pthread_cancel) must not come between socket() and close(): close() is a cancellation point,
+   and a stop that was already waiting ended the worker there with the descriptor still open. "PASV" and "ABOR" in one packet lost
+   a descriptor each time. */
+int isPortInUse(int port)
+{
+    int previousCancelState;
+    int inUse;
+
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previousCancelState);
+    inUse = portIsInUse(port);
+    pthread_setcancelstate(previousCancelState, NULL);
+    return inUse;
+}
 
 /* The replies of the control connection are small and come one after the other (150 then 226). Without
    TCP_NODELAY the second one waits for the ACK of the first, which the client delays by about 40 ms: every
@@ -1163,8 +1153,22 @@ static void fdRemove(ftpDataType * ftpData, int index)
 
 #endif
 
+void fdPause(ftpDataType * ftpData, int index)
+{
+    /* with poll() the list of the descriptors is built at every wait and leaves out the clients with a job (waitForClientEvents) */
+    fdRemove(ftpData, index);
+}
+
+void fdResume(ftpDataType * ftpData, int index)
+{
+    fdAdd(ftpData, index);
+}
+
 void closeSocket(ftpDataType * ftpData, int processingSocket)
 {
+    /* a slow command still running in its thread writes on this socket and on its TLS object: it ends first (the descriptor number could be
+       reused, and SSL_shutdown() below must not run together with its SSL_write()). The control loop comes here only when it has ended. */
+    joinSlowJob(ftpData, processingSocket);
 
 #ifdef OPENSSL_ENABLED
 	/* The condition used to be dataChannelIsTls (the protection of the data
@@ -1202,9 +1206,37 @@ void closeSocket(ftpDataType * ftpData, int processingSocket)
     return;
 }
 
+/* Closes the connection, or says that it must be closed and comes back later if a thread of the client is still running: waiting for
+   it here would stop every client. Returns 1 if it is closed. */
+int closeClientIfPossible(ftpDataType * ftpData, int processingSocket)
+{
+    clientDataType *client = &ftpData->clients[processingSocket];
+
+    client->closeTheClient = 1;
+
+    /* a slow command is running in its thread: the connection is shut down, what the thread writes fails at once */
+    if (client->jobRunning == 1 && __atomic_load_n(&client->jobFinished, __ATOMIC_ACQUIRE) == 0)
+    {
+        shutdown(client->socketDescriptor, SHUT_RDWR);
+        return 0;
+    }
+
+    /* the data worker: the first time it has a moment to end, as it nearly always does */
+    if (dataWorkerHasEnded(ftpData, processingSocket, client->waitingForWorker == 0 ? WORKER_STOP_WAIT_US : 0) == 0)
+    {
+        waitForDataWorker(ftpData, processingSocket);
+        return 0;
+    }
+
+    closeClient(ftpData, processingSocket);
+    return 1;
+}
+
 void closeClient(ftpDataType * ftpData, int processingSocket)
 {
     clientDataType *client = &ftpData->clients[processingSocket];
+
+    dataWorkerIsNotAwaited(ftpData, processingSocket);
 
     /* refused connections (too many from an address) are not logged one by one */
     if (client->accessLogged == 1)
@@ -1242,6 +1274,23 @@ void checkClientConnectionTimeout(ftpDataType * ftpData)
                 continue;
             }
 
+        /* A slow command is running in its thread (STAT, HASH, PAM, the authentication hook): it is not idle, and the 421 would
+           wait for the reply that the thread is writing. The times are looked at again when the command has ended. */
+        if (ftpData->clients[processingSock].jobRunning == 1 || ftpData->clients[processingSock].waitingForWorker == 1)
+        {
+            continue;
+        }
+
+        #ifdef OPENSSL_ENABLED
+        /* A handshake that has stopped half way gives no more events on the socket: its time is looked at here too */
+        if (ftpData->clients[processingSock].tlsIsNegotiating == 1 && ftpData->clients[processingSock].closeTheClient == 0 &&
+            now - (int)ftpData->clients[processingSock].tlsNegotiatingTimeStart > TLS_NEGOTIATING_TIMEOUT)
+        {
+            markClientForClosing(ftpData, processingSock, "TLS handshake not completed in time");
+            continue;
+        }
+        #endif
+
         /* Max idle time check, close the connection if time is elapsed */
         if (ftpData->ftpParameters.maximumIdleInactivity != 0 &&
             now - (int)ftpData->clients[processingSock].lastActivityTimeStamp > ftpData->ftpParameters.maximumIdleInactivity)
@@ -1275,25 +1324,21 @@ void checkClientConnectionTimeout(ftpDataType * ftpData)
 
 void flushLoginWrongTriesData(ftpDataType * ftpData)
 {
-    int i;
-    //my_printf("\n flushLoginWrongTriesData size of the vector : %d", ftpData->loginFailsVector.Size);
-    
-    for (i = (ftpData->loginFailsVector.Size-1); i >= 0; i--)
+    static time_t last = 0;
+    time_t now = time(NULL);
+
+    (void)ftpData;
+    if (now - last >= 60)
     {
-        //my_printf("\n last login fail attempt : %d", ((loginFailsDataType *) ftpData->loginFailsVector.Data[i])->failTimeStamp);
-        
-        if ( (time(NULL) - ((loginFailsDataType *) ftpData->loginFailsVector.Data[i])->failTimeStamp) > WRONG_PASSWORD_ALLOWED_RETRY_TIME)
-        {
-            //my_printf("\n Deleting element : %d", i);
-            ftpData->loginFailsVector.DeleteAt(&ftpData->loginFailsVector, i, deleteLoginFailsData);
-        }
+        last = now;
+        addressTablesClean(WRONG_PASSWORD_ALLOWED_RETRY_TIME, now);
     }
 }
 
 #ifdef OPENSSL_ENABLED
 /* A TLS record (up to 16 KB) is decrypted as a whole at the first read, but the control
    channel reads 4096 bytes at a time: the rest stays inside OpenSSL, where select()
-   does not see it. */
+   does not see it. 1 = yes, 0 = no, -1 = not known now (a reply is being written): ask again soon. */
 static int hasDecryptedDataWaiting(ftpDataType * ftpData, int index)
 {
     int pending;
@@ -1305,8 +1350,17 @@ static int hasDecryptedDataWaiting(ftpDataType * ftpData, int index)
         return 0;
     }
 
-    /* the worker may be writing a reply on the same SSL object */
-    pthread_mutex_lock(&ftpData->clients[index].writeMutex);
+    /* a slow command is running: the client is not read until it has ended (and STAT keeps the mutex meanwhile) */
+    if (ftpData->clients[index].jobRunning == 1 || ftpData->clients[index].waitingForWorker == 1)
+    {
+        return 0;
+    }
+
+    /* the worker may be writing a reply on the same SSL object: the control thread serves every client and does not wait for it */
+    if (pthread_mutex_trylock(&ftpData->clients[index].writeMutex) != 0)
+    {
+        return -1;
+    }
     pending = SSL_pending(ftpData->clients[index].ssl);
     pthread_mutex_unlock(&ftpData->clients[index].writeMutex);
 
@@ -1316,19 +1370,51 @@ static int hasDecryptedDataWaiting(ftpDataType * ftpData, int index)
 
 /* Waits (at most 10 seconds) for activity and marks who has it: the listening socket
    (mainSocketReady) and every client with something to read, an error or a hang up (socketEventReady). */
+void stopAcceptingConnections(ftpDataType *ftpData)
+{
+    if (ftpData->connectionData.theMainSocket < 0)
+        return;
+
+#ifdef UFTP_USE_EPOLL
+    epoll_ctl(ftpData->connectionData.epollFd, EPOLL_CTL_DEL, ftpData->connectionData.theMainSocket, NULL);
+#endif
+    shutdown(ftpData->connectionData.theMainSocket, SHUT_RDWR);
+    close(ftpData->connectionData.theMainSocket);
+    ftpData->connectionData.theMainSocket = -1;       /* poll() ignores a negative descriptor */
+    ftpData->connectionData.mainSocketReady = 0;
+}
+
 int waitForClientEvents(ftpDataType * ftpData)
 {
     int timeoutMilliseconds = 10000;
     int count;
 
+    /* an orderly stop is going on: the transfers in progress are looked at often (and a signal ends the wait anyway) */
+    if (uftpShutdownRequested)
+        timeoutMilliseconds = 200;
+    else if (ftpData->ftpParameters.controlSocket[0] != '\0')
+        timeoutMilliseconds = 200;          /* what uftpctl waits, at most */
+    else if (ftpData->ftpParameters.healthPort != 0)
+        timeoutMilliseconds = 1000;         /* what the metrics say is at most a second or two old */
+
+    /* a slow command is running in a thread: its end is seen at the next turn, so do not sleep long (a few ms of delay for its client) */
+    if ((ftpData->jobsRunning > 0 || ftpData->workersAwaited > 0) && timeoutMilliseconds > 10)
+        timeoutMilliseconds = 10;
+
     #ifdef OPENSSL_ENABLED
     /* a client with data already decrypted is readable now: do not wait for the socket */
     for (int i = 0; i < ftpData->ftpParameters.maxClients; i++)
     {
-        if (hasDecryptedDataWaiting(ftpData, i))
+        int waiting = hasDecryptedDataWaiting(ftpData, i);
+
+        if (waiting == 1)
         {
             timeoutMilliseconds = 0;
             break;
+        }
+        if (waiting == -1 && timeoutMilliseconds > 10)
+        {
+            timeoutMilliseconds = 10;
         }
     }
     #endif
@@ -1341,7 +1427,8 @@ int waitForClientEvents(ftpDataType * ftpData)
         /* A client that is to be closed (QUIT, a failed login, a refused connection...) is closed at the next turn of the
            loop: with nothing else happening that turn started only after the 10 seconds of the wait, and the connection
            stayed open that long after the 221 of QUIT (a client that waits for the server to close it waited 10 s). */
-        if (ftpData->clients[i].closeTheClient == 1)
+        /* (not one with a slow command in progress: it is closed when the command has ended) */
+        if (ftpData->clients[i].closeTheClient == 1 && ftpData->clients[i].jobRunning == 0 && ftpData->clients[i].waitingForWorker == 0)
         {
             timeoutMilliseconds = 0;
         }
@@ -1376,7 +1463,7 @@ int waitForClientEvents(ftpDataType * ftpData)
 
         for (int i = 0; i < ftpData->ftpParameters.maxClients; i++)
         {
-            if (isClientConnected(ftpData, i) == 1)
+            if (isClientConnected(ftpData, i) == 1 && ftpData->clients[i].jobRunning == 0 && ftpData->clients[i].waitingForWorker == 0)
             {
                 list[used].fd = ftpData->clients[i].socketDescriptor;
                 list[used].events = POLLIN | POLLPRI;
@@ -1410,7 +1497,7 @@ int waitForClientEvents(ftpDataType * ftpData)
     #ifdef OPENSSL_ENABLED
     for (int i = 0; i < ftpData->ftpParameters.maxClients; i++)
     {
-        if (hasDecryptedDataWaiting(ftpData, i))
+        if (hasDecryptedDataWaiting(ftpData, i) == 1)
         {
             ftpData->clients[i].socketEventReady = 1;
         }
@@ -1453,9 +1540,6 @@ int getAvailableClientSocketIndex(ftpDataType * ftpData)
 static int connectionRateIsExceeded(ftpDataType * ftpData, const char *address)
 {
     char key[INET6_ADDRSTRLEN];
-    unsigned int slot = 5381;
-    time_t now = time(NULL);
-    connectionRateType *entry;
 
     if (ftpData->ftpParameters.maximumConnectionRatePerIp <= 0)
     {
@@ -1463,48 +1547,17 @@ static int connectionRateIsExceeded(ftpDataType * ftpData, const char *address)
     }
 
     addressKey(address, key, sizeof(key));
-
-    for (const char *c = key; *c != '\0'; c++)
-    {
-        slot = slot * 33 + (unsigned char)*c;
-    }
-
-    entry = &ftpData->connectionRate[slot % CONNECTION_RATE_TABLE_SIZE];
-
-    /* another address on the same entry, or a minute gone: start again */
-    if (strcmp(entry->key, key) != 0 || now - entry->windowStart >= CONNECTION_RATE_WINDOW)
-    {
-        snprintf(entry->key, sizeof(entry->key), "%s", key);
-        entry->windowStart = now;
-        entry->count = 0;
-    }
-
-    entry->count++;
-    return entry->count > ftpData->ftpParameters.maximumConnectionRatePerIp;
+    return addressNewConnection(key, CONNECTION_RATE_WINDOW, time(NULL)) > ftpData->ftpParameters.maximumConnectionRatePerIp;
 }
 
-static void refuseTooManyNewConnections(ftpDataType * ftpData, int clientIndex)
+/* A connection that gets no slot: the reply and the end (it used to take a slot until the next turn of the loop, up to 10 seconds) */
+static void refuseSocket(int refusedSocket, const char *message)
 {
-    socketPrintf(ftpData, clientIndex, "s", "421 Too many connections from your address, please try again later.\r\n");
-    /* The log first: closeClient() clears the address of the client, and a line that does not
-       say who it was is of no use (fail2ban, a firewall rule, the administrator). */
-    LOGF("%sConnection refused: %s opened more than %d connections in the last minute", LOG_SECURITY_PREFIX,
-         ftpData->clients[clientIndex].clientIpAddress, ftpData->ftpParameters.maximumConnectionRatePerIp);
-    /* Closed now, not at the next turn of the loop: that can be 10 seconds away when nothing else
-       happens, and a refused connection would keep its slot for that long. */
-    closeClient(ftpData, clientIndex);
-}
-
-/* No slot left for a new client. RFC 959: 421 and the connection is closed (it used to be
-   "10068 ...", which is not a reply code). */
-static void refuseConnectionServerIsFull(ftpDataType * ftpData, int refusedSocket)
-{
-    static const char message[] = "421 Server reached the maximum number of connections, please try later.\r\n";
-    ssize_t written = write(refusedSocket, message, sizeof(message) - 1);
+    healthCount(HEALTH_CONNECTION_REFUSED);
+    ssize_t written = send(refusedSocket, message, strlen(message), MSG_NOSIGNAL);
     (void)written;
     shutdown(refusedSocket, SHUT_RDWR);
     close(refusedSocket);
-    LOGF("%sConnection refused: the server has reached the maximum number of clients (%d)", LOG_DEBUG_PREFIX, ftpData->ftpParameters.maxClients);
 }
 
 /* The server is full. The connections that have not logged in are the ones that can go: they
@@ -1521,7 +1574,9 @@ static int sendAwayTheOldestUnauthenticatedClient(ftpDataType * ftpData)
         if (isClientConnected(ftpData, i) == 1 &&
             ftpData->clients[i].login.userLoggedIn == 0 &&
             ftpData->clients[i].closeTheClient == 0 &&
-            (victim == -1 || ftpData->clients[i].connectionTimeStamp < ftpData->clients[victim].connectionTimeStamp))
+            ftpData->clients[i].waitingForWorker == 0 &&
+            ftpData->clients[i].jobRunning == 0 &&          /* closing it would wait for the end of the job */
+            (victim == -1 || ftpData->clients[i].connectionId < ftpData->clients[victim].connectionId))     /* not the time: many can come in one second */
         {
             victim = i;
         }
@@ -1543,270 +1598,170 @@ static int sendAwayTheOldestUnauthenticatedClient(ftpDataType * ftpData)
     return victim;
 }
 
+/* accept() failed: there is no connection, so nothing to close (the slot used to be closed, and the clients were not served). Without free
+   descriptors or memory the connection stays in the queue and the listening socket stays ready: a short pause, so that the loop does not spin;
+   the clients are served meanwhile, and the ones that leave give their descriptors back. */
+static void acceptFailed(ftpDataType *ftpData)
+{
+    int acceptError = errno;
+
+    ftpData->connectionData.mainSocketReady = 0;      /* once for each turn of the control loop */
+
+    /* gone before it was accepted */
+    if (acceptError == EAGAIN || acceptError == EWOULDBLOCK || acceptError == EINTR || acceptError == ECONNABORTED)
+    {
+        return;
+    }
+
+    LOGF("%sCan not accept a connection: %s", LOG_ERROR_PREFIX, strerror(acceptError));
+
+    if (acceptError == EMFILE || acceptError == ENFILE || acceptError == ENOMEM || acceptError == ENOBUFS)
+    {
+        poll(NULL, 0, 10);
+    }
+}
+
+/* The address of a peer as text: the same form as in clientIpAddress */
+static void peerAddressText(const struct sockaddr_storage *peer, char *text, size_t size)
+{
+    text[0] = '\0';
 #ifdef IPV6_ENABLED
-
-int evaluateClientSocketConnection(ftpDataType * ftpData)
-{
-
-    if (ftpData->connectionData.mainSocketReady == 1)
-    {
-        int availableSocketIndex = getAvailableClientSocketIndex(ftpData);
-
-        if (availableSocketIndex == -1)
-        {
-            availableSocketIndex = sendAwayTheOldestUnauthenticatedClient(ftpData);
-        }
-
-        if (availableSocketIndex != -1) //get available socket  
-        {
-            if ((ftpData->clients[availableSocketIndex].socketDescriptor = accept(ftpData->connectionData.theMainSocket, (struct sockaddr *)&ftpData->clients[availableSocketIndex].client_sockaddr_in, (socklen_t*)&ftpData->clients[availableSocketIndex].sockaddr_in_size)) !=- 1)
-            {
-                int numberOfConnectionFromSameIp, i;
-                numberOfConnectionFromSameIp = 0;
-                ftpData->connectedClients++;
-                setTcpNoDelay(ftpData->clients[availableSocketIndex].socketDescriptor);
-                ftpData->clients[availableSocketIndex].socketIsConnected = 1;
-
-                fcntl(ftpData->clients[availableSocketIndex].socketDescriptor, F_SETFL, O_NONBLOCK);
-
-                fdAdd(ftpData, availableSocketIndex);
-
-				// -  - //
-				ftpData->clients[availableSocketIndex].sockaddr_in_server_size = sizeof(ftpData->clients[availableSocketIndex].server_sockaddr_in);
-				ftpData->clients[availableSocketIndex].sockaddr_in_size = sizeof(ftpData->clients[availableSocketIndex].client_sockaddr_in);	
-
-				getpeername(ftpData->clients[availableSocketIndex].socketDescriptor, (struct sockaddr *)&ftpData->clients[availableSocketIndex].client_sockaddr_in, &ftpData->clients[availableSocketIndex].sockaddr_in_size);
-				if(inet_ntop(AF_INET6, &ftpData->clients[availableSocketIndex].client_sockaddr_in.sin6_addr, ftpData->clients[availableSocketIndex].clientIpAddress, sizeof(ftpData->clients[availableSocketIndex].clientIpAddress))) 
-				{
-					ftpData->clients[availableSocketIndex].clientPort = (int) ntohs(ftpData->clients[availableSocketIndex].client_sockaddr_in.sin6_port);
-				}
-
-
-				getsockname(ftpData->clients[availableSocketIndex].socketDescriptor, (struct sockaddr *)&ftpData->clients[availableSocketIndex].server_sockaddr_in, &ftpData->clients[availableSocketIndex].sockaddr_in_server_size);
-				if(inet_ntop(AF_INET6, &ftpData->clients[availableSocketIndex].server_sockaddr_in.sin6_addr, ftpData->clients[availableSocketIndex].serverIpAddress, sizeof(ftpData->clients[availableSocketIndex].serverIpAddress))) 
-				{
-					;
-				}
-
-				if (is_ipv4_mapped_ipv6(ftpData->clients[availableSocketIndex].clientIpAddress))
-				{
-
-					sscanf (ftpData->clients[availableSocketIndex].serverIpAddress,"::ffff:%d.%d.%d.%d", &ftpData->clients[availableSocketIndex].serverIpV4AddressInteger[0],
-																									&ftpData->clients[availableSocketIndex].serverIpV4AddressInteger[1],
-																									&ftpData->clients[availableSocketIndex].serverIpV4AddressInteger[2],
-																									&ftpData->clients[availableSocketIndex].serverIpV4AddressInteger[3]);
-				}
-				else
-				{
-					;
-				}
-
-				// Check if it's an IPv4-mapped address
-				if (is_ipv4_mapped_ipv6(ftpData->clients[availableSocketIndex].clientIpAddress))
-				{
-					ftpData->clients[availableSocketIndex].isIpV6 = 0;
-				}
-				else 
-				{
-					ftpData->clients[availableSocketIndex].isIpV6 = 1;
-				}
-
-
-                ftpData->clients[availableSocketIndex].connectionTimeStamp = (int)time(NULL);
-                ftpData->clients[availableSocketIndex].lastActivityTimeStamp = (int)time(NULL);
-                ftpData->clients[availableSocketIndex].loginTimerStart = (int)time(NULL);
-                
-                for (i = 0; i <ftpData->ftpParameters.maxClients; i++)
-                {
-                    if (i == availableSocketIndex)
-                    {
-                        continue;
-                    }
-                    
-                    if (strcmp(ftpData->clients[availableSocketIndex].clientIpAddress, ftpData->clients[i].clientIpAddress) == 0) {
-                        numberOfConnectionFromSameIp++;
-                    }
-                }
-                /* every connection counts for the limit of the rate, also the ones refused below for another
-                   reason (it used to be asked only if the limit per address had not been reached) */
-                int rateExceeded = connectionRateIsExceeded(ftpData, ftpData->clients[availableSocketIndex].clientIpAddress);
-
-                if (ftpData->ftpParameters.maximumConnectionsPerIp > 0 &&
-                    numberOfConnectionFromSameIp >= ftpData->ftpParameters.maximumConnectionsPerIp)
-                {
-                	socketPrintf(ftpData, availableSocketIndex, "sss", "530 too many connection from your ip address ", ftpData->clients[availableSocketIndex].clientIpAddress, " \r\n");
-                    markClientForClosing(ftpData, availableSocketIndex, "too many connections from the address");
-					LOGF("%stoo many connection from ip address: %s maximum allowed: %d", LOG_SECURITY_PREFIX, ftpData->clients[availableSocketIndex].clientIpAddress, ftpData->ftpParameters.maximumConnectionsPerIp); 
-                }
-                else if (rateExceeded == 1)
-                {
-                    refuseTooManyNewConnections(ftpData, availableSocketIndex);
-                }
-                else
-                {
-                    ftpData->clients[availableSocketIndex].accessLogged = 1;
-                    LOG_CLIENT(ftpData, availableSocketIndex, LOG_ACCESS_PREFIX, "connection opened");
-
-                	int returnCode = socketPrintf(ftpData, availableSocketIndex, "s", ftpData->welcomeMessage);
-                	if (returnCode <= 0)
-                	{
-                		ftpData->clients[availableSocketIndex].closeTheClient = 1;
-                	}
-                }
-                
-                return 1;
-            }
-            else
-            {
-                //Errors while accepting, socket will be closed
-                LOGF("%sCan not accept a connection: %s", LOG_ERROR_PREFIX, strerror(errno));
-                ftpData->clients[availableSocketIndex].closeTheClient = 1;
-                //my_printf("\n2 Errno = %d", errno);
-                return 1;
-            }
-        }
-        else
-        {
-            int socketRefuseFd;
-            struct sockaddr_in6 socketRefuse_sockaddr_in;
-			socklen_t socketRefuse_in_size = sizeof(socketRefuse_sockaddr_in);
-            if ((socketRefuseFd = accept(ftpData->connectionData.theMainSocket, (struct sockaddr *)&socketRefuse_sockaddr_in, &socketRefuse_in_size))!=-1)
-            {
-                refuseConnectionServerIsFull(ftpData, socketRefuseFd);
-            }
-
-            return 0;
-        }
-    }
-    else
-    {
-        //No new socket
-        return 0;
-    }
-}
-
+    inet_ntop(AF_INET6, &((const struct sockaddr_in6 *)peer)->sin6_addr, text, (socklen_t)size);
 #else
+    inet_ntop(AF_INET, &((const struct sockaddr_in *)peer)->sin_addr, text, (socklen_t)size);
+#endif
+}
+
+/* A new connection. Who it is comes first: the limits of the address are looked at before a slot is taken, so that a connection that is refused
+   does not send anybody away from a full server. Returns 1 if a connection has been accepted or refused, 0 if there was none. */
+static unsigned long lastConnectionId = 0;
 
 int evaluateClientSocketConnection(ftpDataType * ftpData)
 {
-    if (ftpData->connectionData.mainSocketReady == 1)
+    struct sockaddr_storage peer;
+    socklen_t peerSize = sizeof(peer);
+    char address[INET6_ADDRSTRLEN];
+    int newSocket, index, fromTheSameAddress = 0, rateExceeded;
+    clientDataType *client;
+
+    if (ftpData->connectionData.mainSocketReady != 1)
     {
-        int availableSocketIndex = getAvailableClientSocketIndex(ftpData);
-
-        if (availableSocketIndex == -1)
-        {
-            availableSocketIndex = sendAwayTheOldestUnauthenticatedClient(ftpData);
-        }
-
-        if (availableSocketIndex != -1) //get available socket  
-        {
-            if ((ftpData->clients[availableSocketIndex].socketDescriptor = accept(ftpData->connectionData.theMainSocket, (struct sockaddr *)&ftpData->clients[availableSocketIndex].client_sockaddr_in, (socklen_t*)&ftpData->clients[availableSocketIndex].sockaddr_in_size))!=-1)
-            {
-                int numberOfConnectionFromSameIp, i;
-                numberOfConnectionFromSameIp = 0;
-                ftpData->connectedClients++;
-                setTcpNoDelay(ftpData->clients[availableSocketIndex].socketDescriptor);
-                ftpData->clients[availableSocketIndex].socketIsConnected = 1;
-
-                fcntl(ftpData->clients[availableSocketIndex].socketDescriptor, F_SETFL, O_NONBLOCK);
-
-                fdAdd(ftpData, availableSocketIndex);
-
-                getsockname(ftpData->clients[availableSocketIndex].socketDescriptor, (struct sockaddr *)&ftpData->clients[availableSocketIndex].server_sockaddr_in, (socklen_t*)&ftpData->clients[availableSocketIndex].sockaddr_in_server_size);
-                inet_ntop(AF_INET,
-                          &(ftpData->clients[availableSocketIndex].server_sockaddr_in.sin_addr),
-                          ftpData->clients[availableSocketIndex].serverIpAddress,
-                          INET_ADDRSTRLEN);
-                //my_printf("\n Server IP: %s", ftpData->clients[availableSocketIndex].serverIpAddress);
-                //my_printf("Server: New client connected with id: %d", availableSocketIndex);
-                //my_printf("\nServer: Clients connected: %d", ftpData->connectedClients);
-                sscanf (ftpData->clients[availableSocketIndex].serverIpAddress,"%d.%d.%d.%d",   &ftpData->clients[availableSocketIndex].serverIpV4AddressInteger[0],
-                                                                                                &ftpData->clients[availableSocketIndex].serverIpV4AddressInteger[1],
-                                                                                                &ftpData->clients[availableSocketIndex].serverIpV4AddressInteger[2],
-                                                                                                &ftpData->clients[availableSocketIndex].serverIpV4AddressInteger[3]);
-
-                inet_ntop(AF_INET,
-                          &(ftpData->clients[availableSocketIndex].client_sockaddr_in.sin_addr),
-                          ftpData->clients[availableSocketIndex].clientIpAddress,
-                          INET_ADDRSTRLEN);
-                //my_printf("\n Client IP: %s", ftpData->clients[availableSocketIndex].clientIpAddress);
-                ftpData->clients[availableSocketIndex].clientPort = (int) ntohs(ftpData->clients[availableSocketIndex].client_sockaddr_in.sin_port);      
-                //my_printf("\nClient port is: %d\n", ftpData->clients[availableSocketIndex].clientPort);
-
-                ftpData->clients[availableSocketIndex].connectionTimeStamp = (int)time(NULL);
-                ftpData->clients[availableSocketIndex].lastActivityTimeStamp = (int)time(NULL);
-                ftpData->clients[availableSocketIndex].loginTimerStart = (int)time(NULL);
-                
-                for (i = 0; i <ftpData->ftpParameters.maxClients; i++)
-                {
-                    if (i == availableSocketIndex)
-                    {
-                        continue;
-                    }
-                    
-                    if (strcmp(ftpData->clients[availableSocketIndex].clientIpAddress, ftpData->clients[i].clientIpAddress) == 0) {
-                        numberOfConnectionFromSameIp++;
-                    }
-                }
-                /* every connection counts for the limit of the rate, also the ones refused below for another
-                   reason (it used to be asked only if the limit per address had not been reached) */
-                int rateExceeded = connectionRateIsExceeded(ftpData, ftpData->clients[availableSocketIndex].clientIpAddress);
-
-                if (ftpData->ftpParameters.maximumConnectionsPerIp > 0 &&
-                    numberOfConnectionFromSameIp >= ftpData->ftpParameters.maximumConnectionsPerIp)
-                {
-                	socketPrintf(ftpData, availableSocketIndex, "sss", "530 too many connection from your ip address ", ftpData->clients[availableSocketIndex].clientIpAddress, " \r\n");
-                    markClientForClosing(ftpData, availableSocketIndex, "too many connections from the address");
-					LOGF("%stoo many connection from ip address: %s maximum allowed: %d", LOG_SECURITY_PREFIX, ftpData->clients[availableSocketIndex].clientIpAddress, ftpData->ftpParameters.maximumConnectionsPerIp);
-                }
-                else if (rateExceeded == 1)
-                {
-                    refuseTooManyNewConnections(ftpData, availableSocketIndex);
-                }
-                else
-                {
-                    ftpData->clients[availableSocketIndex].accessLogged = 1;
-                    LOG_CLIENT(ftpData, availableSocketIndex, LOG_ACCESS_PREFIX, "connection opened");
-
-                	int returnCode = socketPrintf(ftpData, availableSocketIndex, "s", ftpData->welcomeMessage);
-                	if (returnCode <= 0)
-                	{
-                		ftpData->clients[availableSocketIndex].closeTheClient = 1;
-                	}
-                }
-                
-                return 1;
-            }
-            else
-            {
-                //Errors while accepting, socket will be closed
-                LOGF("%sCan not accept a connection: %s", LOG_ERROR_PREFIX, strerror(errno));
-                ftpData->clients[availableSocketIndex].closeTheClient = 1;
-                //my_printf("\n2 Errno = %d", errno);
-                return 1;
-            }
-        }
-        else
-        {
-            int socketRefuseFd, socketRefuse_in_size;
-            socketRefuse_in_size = sizeof(struct sockaddr_in);
-            struct sockaddr_in socketRefuse_sockaddr_in;
-            if ((socketRefuseFd = accept(ftpData->connectionData.theMainSocket, (struct sockaddr *)&socketRefuse_sockaddr_in, (socklen_t*)&socketRefuse_in_size))!=-1)
-            {
-                refuseConnectionServerIsFull(ftpData, socketRefuseFd);
-            }
-
-            return 0;
-        }
-    }
-    else
-    {
-        //No new socket
         return 0;
     }
-}
 
+    memset(&peer, 0, sizeof(peer));
+    newSocket = accept(ftpData->connectionData.theMainSocket, (struct sockaddr *)&peer, &peerSize);
+
+    if (newSocket == -1)
+    {
+        acceptFailed(ftpData);
+        return 0;
+    }
+
+    fcntl(newSocket, F_SETFL, O_NONBLOCK);
+    peerAddressText(&peer, address, sizeof(address));
+
+    for (int i = 0; i < ftpData->ftpParameters.maxClients; i++)
+    {
+        if (strcmp(address, ftpData->clients[i].clientIpAddress) == 0)
+        {
+            fromTheSameAddress++;
+        }
+    }
+
+    /* every connection counts for the limit of the rate, also the ones refused below for another
+       reason (it used to be asked only if the limit per address had not been reached) */
+    rateExceeded = connectionRateIsExceeded(ftpData, address);
+
+    if (ftpData->ftpParameters.maximumConnectionsPerIp > 0 && fromTheSameAddress >= ftpData->ftpParameters.maximumConnectionsPerIp)
+    {
+        char message[INET6_ADDRSTRLEN + 80];
+
+        snprintf(message, sizeof(message), "530 too many connection from your ip address %s \r\n", address);
+        refuseSocket(newSocket, message);
+        LOGF("%stoo many connection from ip address: %s maximum allowed: %d", LOG_SECURITY_PREFIX, address, ftpData->ftpParameters.maximumConnectionsPerIp);
+        return 1;
+    }
+
+    if (rateExceeded == 1)
+    {
+        refuseSocket(newSocket, "421 Too many connections from your address, please try again later.\r\n");
+        LOGF("%sConnection refused: %s opened more than %d connections in the last minute", LOG_SECURITY_PREFIX,
+             address, ftpData->ftpParameters.maximumConnectionRatePerIp);
+        return 1;
+    }
+
+    index = getAvailableClientSocketIndex(ftpData);
+
+    if (index == -1)
+    {
+        index = sendAwayTheOldestUnauthenticatedClient(ftpData);
+    }
+
+    if (index == -1)
+    {
+        refuseSocket(newSocket, "421 Server reached the maximum number of connections, please try later.\r\n");
+        LOGF("%sConnection refused: the server has reached the maximum number of clients (%d)", LOG_DEBUG_PREFIX, ftpData->ftpParameters.maxClients);
+        return 1;
+    }
+
+    client = &ftpData->clients[index];
+
+    /* the buffers of the connection (about 20 KB): made now, freed when it ends */
+    if (clientBuffersAllocate(ftpData, index) != 0)
+    {
+        LOGF("%sNo memory for a new connection: refused", LOG_ERROR_PREFIX);
+        close(newSocket);
+        return 1;
+    }
+
+    client->socketDescriptor = newSocket;
+    ftpData->connectedClients++;
+    setTcpNoDelay(newSocket);
+    client->socketIsConnected = 1;
+    fdAdd(ftpData, index);
+
+    memcpy(&client->client_sockaddr_in, &peer, sizeof(client->client_sockaddr_in));
+    client->sockaddr_in_size = sizeof(client->client_sockaddr_in);
+    snprintf(client->clientIpAddress, sizeof(client->clientIpAddress), "%s", address);
+    client->sockaddr_in_server_size = sizeof(client->server_sockaddr_in);
+    getsockname(newSocket, (struct sockaddr *)&client->server_sockaddr_in, &client->sockaddr_in_server_size);
+
+#ifdef IPV6_ENABLED
+    client->clientPort = (int) ntohs(client->client_sockaddr_in.sin6_port);
+    inet_ntop(AF_INET6, &client->server_sockaddr_in.sin6_addr, client->serverIpAddress, sizeof(client->serverIpAddress));
+
+    /* an IPv4 client on the IPv6 socket */
+    client->isIpV6 = is_ipv4_mapped_ipv6(client->clientIpAddress) ? 0 : 1;
+    if (client->isIpV6 == 0)
+    {
+        sscanf(client->serverIpAddress, "::ffff:%d.%d.%d.%d", &client->serverIpV4AddressInteger[0], &client->serverIpV4AddressInteger[1],
+               &client->serverIpV4AddressInteger[2], &client->serverIpV4AddressInteger[3]);
+    }
+#else
+    client->clientPort = (int) ntohs(client->client_sockaddr_in.sin_port);
+    inet_ntop(AF_INET, &client->server_sockaddr_in.sin_addr, client->serverIpAddress, INET_ADDRSTRLEN);
+    sscanf(client->serverIpAddress, "%d.%d.%d.%d", &client->serverIpV4AddressInteger[0], &client->serverIpV4AddressInteger[1],
+           &client->serverIpV4AddressInteger[2], &client->serverIpV4AddressInteger[3]);
 #endif
+
+    client->connectionTimeStamp = (int)time(NULL);
+    client->lastActivityTimeStamp = (int)time(NULL);
+    client->loginTimerStart = (int)time(NULL);
+
+    client->accessLogged = 1;
+    client->connectionId = ++lastConnectionId;
+    client->transferCommand[0] = '\0';
+    healthCount(HEALTH_CONNECTION_OPENED);
+    LOG_CLIENT(ftpData, index, LOG_ACCESS_PREFIX, "connection opened");
+
+    if (socketPrintf(ftpData, index, "s", ftpData->welcomeMessage) <= 0)
+    {
+        client->closeTheClient = 1;
+    }
+
+    return 1;
+}
 
 #ifdef OPENSSL_ENABLED
 /* The data connection of a client can not be used any more (the client closed it during
@@ -1845,6 +1800,36 @@ int acceptSSLConnection(int theSocketId, ftpDataType * ftpData)
     SSL *ssl = ftpData->clients[theSocketId].workerData.serverSsl;
     int sockfd = ftpData->clients[theSocketId].workerData.socketConnection;
 
+    if (ssl == NULL)
+    {
+        /* made here, when the data connection needs it (it is freed when the transfer is over) */
+        /* the context of the control connection, not the one of now: after a new certificate (SIGHUP) a session of before is resumed all the same.
+           The control thread does not change ssl while there is a worker (resetSessionForAuth). */
+        ssl = SSL_new(SSL_get_SSL_CTX(ftpData->clients[theSocketId].ssl));
+        if (ssl == NULL)
+        {
+            markClientForClosing(ftpData, theSocketId, "TLS setup of the data connection failed (SSL_new)");
+            return -1;
+        }
+        #if OPENSSL_VERSION_NUMBER >= 0x10101000L
+        /* No TLS 1.3 session ticket on the data connection. A client that uploads starts to send
+           the file right after its Finished; over a link with some latency the ticket of the
+           server crosses with the data and GnuTLS clients (lftp, FileZilla) answer with a reset:
+           426 and a file cut after the first TLS record. The control connection still sends the
+           tickets, which are what a client resumes. */
+        SSL_set_num_tickets(ssl, 0);
+        #endif
+        ftpData->clients[theSocketId].workerData.serverSsl = ssl;
+
+        /* only the sessions of the control connection of this client (see resetSessionForAuth) */
+        if (ftpData->ftpParameters.tlsRequireSessionReuse == 1 &&
+            SSL_set_session_id_context(ssl, ftpData->clients[theSocketId].tlsSessionContext, sizeof(ftpData->clients[theSocketId].tlsSessionContext)) != 1)
+        {
+            markClientForClosing(ftpData, theSocketId, "TLS setup of the data connection failed (SSL_set_session_id_context)");
+            return -1;
+        }
+    }
+
     my_printf("\nSSL SSL_set_fd start");
     
     int rc = SSL_set_fd(ssl, sockfd);
@@ -1859,14 +1844,14 @@ int acceptSSLConnection(int theSocketId, ftpDataType * ftpData)
     int flags = fcntl(sockfd, F_GETFL, 0);
     if (flags == -1)
     {
-        perror("fcntl get flags");
+        LOGF("%sfcntl (get flags) failed on the data connection: %s", LOG_ERROR_PREFIX, strerror(errno));
         ftpData->clients[theSocketId].closeTheClient = 1;
         return -1;
     }
 
     if (fcntl(sockfd, F_SETFL, flags | O_NONBLOCK) == -1)
     {
-        perror("fcntl set nonblocking");
+        LOGF("%sfcntl (non blocking) failed on the data connection: %s", LOG_ERROR_PREFIX, strerror(errno));
         ftpData->clients[theSocketId].closeTheClient = 1;
         return -1;
     }
@@ -1967,11 +1952,25 @@ int acceptSSLConnection(int theSocketId, ftpDataType * ftpData)
         my_printf("\n**** FTPS data connection reused control TLS session.\n");
     } else {
         my_printf("\n**** FTPS data connection did NOT reuse TLS session.\n");
+
+        /* TLS_REQUIRE_SESSION_REUSE: a data connection that starts a new session could be one of somebody else who
+           reached the passive port before the client (the TLS session of the control connection proves who it is). */
+        if (ftpData->ftpParameters.tlsRequireSessionReuse == 1)
+        {
+            LOG_CLIENT(ftpData, theSocketId, LOG_SECURITY_PREFIX,
+                       "data connection refused: it did not resume the TLS session of the control connection (TLS_REQUIRE_SESSION_REUSE)");
+            ERR_clear_error();
+            abandonDataConnection(ftpData, theSocketId, "the data connection did not reuse the TLS session of the control connection");
+            if (ftpData->clients[theSocketId].workerData.commandProcessed == 1)
+                snprintf(ftpData->clients[theSocketId].workerData.theCommandResponse, STRING_SZ_SMALL,
+                         "522 The data connection must reuse the TLS session\r\n");
+            return -1;
+        }
     }
 
     if (fcntl(sockfd, F_SETFL, flags) == -1)
     {
-        perror("fcntl set blocking");
+        LOGF("%sfcntl (blocking) failed on the data connection: %s", LOG_ERROR_PREFIX, strerror(errno));
         ftpData->clients[theSocketId].closeTheClient = 1;
         return -1;
     }

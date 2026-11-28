@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+if [ "${1:-}" = purge ]; then
+    # the files of the users (/srv/ftp) and the certificates that are not ours stay
+    rmdir /etc/uftp/tls 2>/dev/null || true
+    rmdir /etc/uftp 2>/dev/null || true
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+exit 0

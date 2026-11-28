@@ -34,6 +34,7 @@
 #include <poll.h>
 #include <time.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <sys/socket.h>
 #include <string.h>
 #include <arpa/inet.h>
@@ -85,9 +86,8 @@ void cleanupOpenssl()
     // EVP_cleanup();
 }
 
-/* Fatal TLS setup error: the reason (with the OpenSSL error queue) goes to the log,
-   which is written at once because the server stops right after. */
-static void tlsSetupFailed(const char *what, const char *path)
+/* What went wrong, with the first error of OpenSSL. Always 0. */
+static int tlsSetupError(char *error, size_t errorSize, const char *what, const char *path)
 {
     char reason[256] = "";
     unsigned long errorCode = ERR_get_error();
@@ -95,47 +95,209 @@ static void tlsSetupFailed(const char *what, const char *path)
     if (errorCode != 0)
         ERR_error_string_n(errorCode, reason, sizeof(reason));
 
-    LOGF_NOW("%sTLS setup failed: %s %s %s", LOG_FATAL_PREFIX, what, path != NULL ? path : "", reason);
-    ERR_print_errors_fp(stderr);
-    exit(EXIT_FAILURE);
+    snprintf(error, errorSize, "%s %s %s", what, path != NULL ? path : "", reason);
+    return 0;
 }
 
-SSL_CTX *createServerContext()
+#define KEY_PASSWORD_SIZE 1024
+
+typedef struct
 {
-    const SSL_METHOD *method = TLS_server_method();
-    SSL_CTX *ctx = SSL_CTX_new(method);
-    if (!ctx) {
-        tlsSetupFailed("unable to create the server context", NULL);
+    char text[KEY_PASSWORD_SIZE];
+    int isSet;
+    int asked;          /* the key has asked for it: it is protected */
+} keyPasswordType;
+
+/* The first line of the file. 0 if there is none: a key that needs it could not be read. */
+static int readKeyPassword(const char *path, keyPasswordType *password, char *error, size_t errorSize)
+{
+    struct stat info;
+    ssize_t got = 0, length = 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+
+    if (fd < 0 || fstat(fd, &info) != 0 || !S_ISREG(info.st_mode))
+    {
+        if (fd >= 0)
+            close(fd);
+        return tlsSetupError(error, errorSize, "TLS_KEY_PASSWORD_FILE can not be read:", path);
     }
-    return ctx;
+
+    while (length < KEY_PASSWORD_SIZE && (got = read(fd, password->text + length, (size_t)(KEY_PASSWORD_SIZE - length))) > 0)
+        length += got;
+    close(fd);
+
+    if (got < 0)
+    {
+        OPENSSL_cleanse(password->text, sizeof(password->text));
+        return tlsSetupError(error, errorSize, "TLS_KEY_PASSWORD_FILE can not be read:", path);
+    }
+
+    for (ssize_t i = 0; i < length; i++)
+    {
+        if (password->text[i] == '\n' || password->text[i] == '\r')
+        {
+            OPENSSL_cleanse(password->text + i, (size_t)(KEY_PASSWORD_SIZE - i));
+            length = i;
+        }
+    }
+
+    if (length == 0 || length >= KEY_PASSWORD_SIZE)
+    {
+        OPENSSL_cleanse(password->text, sizeof(password->text));
+        return tlsSetupError(error, errorSize, length == 0 ? "TLS_KEY_PASSWORD_FILE has no password in its first line:" : "the password in TLS_KEY_PASSWORD_FILE is too long:", path);
+    }
+
+    password->isSet = 1;
+    return 1;
 }
 
+/* The question of OpenSSL when the key is protected. Without a password the answer is "none": the default would ask the terminal, and a server that
+   starts with nobody in front of it would wait for ever. */
+static int keyPasswordCallback(char *buffer, int size, int forWriting, void *data)
+{
+    keyPasswordType *password = (keyPasswordType *)data;
+    int length;
 
-void configureContext(SSL_CTX *ctx, const char *certPath, const char *keyPath)
+    (void)forWriting;
+    password->asked = 1;
+    length = (int)strlen(password->text);
+
+    if (password->isSet == 0 || length > size)
+        return -1;
+
+    memcpy(buffer, password->text, (size_t)length);
+    return length;
+}
+
+static int loadPrivateKey(SSL_CTX *ctx, const char *keyPath, const char *keyPasswordFile, char *error, size_t errorSize)
+{
+    keyPasswordType password;
+    int loaded;
+
+    memset(&password, 0, sizeof(password));
+    if (keyPasswordFile != NULL && keyPasswordFile[0] != '\0' && readKeyPassword(keyPasswordFile, &password, error, errorSize) == 0)
+        return 0;
+
+    SSL_CTX_set_default_passwd_cb(ctx, keyPasswordCallback);
+    SSL_CTX_set_default_passwd_cb_userdata(ctx, &password);
+    ERR_clear_error();
+    loaded = SSL_CTX_use_PrivateKey_file(ctx, keyPath, SSL_FILETYPE_PEM);
+    SSL_CTX_set_default_passwd_cb(ctx, NULL);
+    SSL_CTX_set_default_passwd_cb_userdata(ctx, NULL);
+    OPENSSL_cleanse(password.text, sizeof(password.text));
+
+    if (loaded > 0)
+        return 1;
+
+    if (password.asked == 1 && password.isSet == 0)
+        return tlsSetupError(error, errorSize, "the private key is protected by a password, set TLS_KEY_PASSWORD_FILE:", keyPath);
+
+    /* a key that could be read but is not the one of the certificate: the error is of the X.509 library */
+    if (password.asked == 1 && ERR_GET_LIB(ERR_peek_error()) != ERR_LIB_X509)
+        return tlsSetupError(error, errorSize, "what is in TLS_KEY_PASSWORD_FILE is not the password of the private key:", keyPath);
+
+    return tlsSetupError(error, errorSize, "invalid private key:", keyPath);
+}
+
+static int configureContext(SSL_CTX *ctx, const char *certPath, const char *keyPath, const char *keyPasswordFile,
+                            const char *minVersion, const char *ciphers, const char *cipherSuites, char *error, size_t errorSize)
 {
     if (!FILE_IsFile(certPath, 1)) {
-        tlsSetupFailed("certificate file not found (CERTIFICATE_PATH):", certPath);
+        return tlsSetupError(error, errorSize, "certificate file not found (CERTIFICATE_PATH):", certPath);
     }
 
     if (!FILE_IsFile(keyPath, 1)) {
-        tlsSetupFailed("private key file not found (PRIVATE_CERTIFICATE_PATH):", keyPath);
+        return tlsSetupError(error, errorSize, "private key file not found (PRIVATE_CERTIFICATE_PATH):", keyPath);
     }
 
     // Removed SSL_CTX_set_ecdh_auto (no-op since OpenSSL 1.1.0)
-    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-    SSL_CTX_set_cipher_list(ctx, "HIGH:!aNULL:!MD5");
+
+    /* TLS_MIN_VERSION: 1.0 and 1.1 are never offered */
+    if (strcmp(minVersion, "1.2") == 0) {
+        SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    }
+    else if (strcmp(minVersion, "1.3") == 0) {
+#ifdef TLS1_3_VERSION
+        SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+#else
+        return tlsSetupError(error, errorSize, "TLS_MIN_VERSION = 1.3 is not possible: this OpenSSL has no TLS 1.3. Value:", minVersion);
+#endif
+    }
+    else {
+        return tlsSetupError(error, errorSize, "TLS_MIN_VERSION must be 1.2 or 1.3 (1.0 and 1.1 are not offered), not:", minVersion);
+    }
+
+    /* TLS_CIPHERS: the ciphers of TLS 1.2 and lower; the call fails if the list matches no cipher */
+    if (SSL_CTX_set_cipher_list(ctx, ciphers) != 1) {
+        return tlsSetupError(error, errorSize, "TLS_CIPHERS matches no cipher of this OpenSSL:", ciphers);
+    }
+
+    /* TLS_CIPHERSUITES: the suites of TLS 1.3, unset = those of OpenSSL */
+    if (cipherSuites != NULL && cipherSuites[0] != '\0') {
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+        if (SSL_CTX_set_ciphersuites(ctx, cipherSuites) != 1) {
+            return tlsSetupError(error, errorSize, "TLS_CIPHERSUITES matches no TLS 1.3 suite of this OpenSSL:", cipherSuites);
+        }
+#else
+        return tlsSetupError(error, errorSize, "TLS_CIPHERSUITES needs OpenSSL 1.1.1 or later:", cipherSuites);
+#endif
+    }
 
     /* the whole chain: the first certificate is the one of the server, the others (fullchain.pem) are sent to the client too */
     if (SSL_CTX_use_certificate_chain_file(ctx, certPath) <= 0) {
-        tlsSetupFailed("invalid certificate:", certPath);
+        return tlsSetupError(error, errorSize, "invalid certificate:", certPath);
     }
 
-    if (SSL_CTX_use_PrivateKey_file(ctx, keyPath, SSL_FILETYPE_PEM) <= 0) {
-        tlsSetupFailed("invalid private key:", keyPath);
-    }
+    if (loadPrivateKey(ctx, keyPath, keyPasswordFile, error, errorSize) == 0)
+        return 0;
 
     // Enable session cache on server side
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_SERVER);
+    return 1;
+}
+
+SSL_CTX *createServerContext(const char *certPath, const char *keyPath, const char *keyPasswordFile,
+                             const char *minVersion, const char *ciphers, const char *cipherSuites, char *error, size_t errorSize)
+{
+    SSL_CTX *ctx;
+
+    ERR_clear_error();
+    ctx = SSL_CTX_new(TLS_server_method());
+
+    if (ctx == NULL)
+        (void)tlsSetupError(error, errorSize, "unable to create the server context", NULL);
+    else if (configureContext(ctx, certPath, keyPath, keyPasswordFile, minVersion, ciphers, cipherSuites, error, errorSize) == 0)
+    {
+        SSL_CTX_free(ctx);
+        ctx = NULL;
+    }
+
+    return ctx;
+}
+
+long long int tlsCertificateEndTime(SSL_CTX *ctx)
+{
+    X509 *certificate = SSL_CTX_get0_certificate(ctx);
+    int days = 0, seconds = 0;
+
+    if (certificate == NULL || ASN1_TIME_diff(&days, &seconds, NULL, X509_get0_notAfter(certificate)) != 1)
+        return 0;
+
+    return (long long int)time(NULL) + (long long int)days * 86400 + seconds;
+}
+
+const char *tlsCertificateEnd(SSL_CTX *ctx, char *text, size_t size)
+{
+    X509 *certificate = SSL_CTX_get0_certificate(ctx);
+    BIO *out = BIO_new(BIO_s_mem());
+    int length = 0;
+
+    if (certificate != NULL && out != NULL && ASN1_TIME_print(out, X509_get0_notAfter(certificate)) == 1)
+        length = BIO_read(out, text, (int)size - 1);
+
+    text[length > 0 ? length : 0] = '\0';
+    BIO_free(out);
+    return length > 0 ? text : "?";
 }
 
 static long long int monotonicMilliseconds(void)
@@ -148,7 +310,7 @@ static long long int monotonicMilliseconds(void)
 /* Waits until the socket is ready for the requested event, the timeout expires or
    *stopRequested becomes non zero (checked every few milliseconds; NULL = not used).
    Returns 1 when ready, 0 otherwise. */
-static int waitSocketEvent(int fd, short events, long long int timeoutMilliseconds, const volatile int *stopRequested)
+static int waitSocketEvent(int fd, short events, long long int timeoutMilliseconds, const _Atomic int *stopRequested)
 {
     struct pollfd descriptor;
     long long int deadline = monotonicMilliseconds() + timeoutMilliseconds;
@@ -201,7 +363,7 @@ static int waitSocketEvent(int fd, short events, long long int timeoutMillisecon
 
    Returns 1 when both close_notify messages have been exchanged, 0 when ours has been
    sent but the one of the peer has not been read, -1 on error or if ours was not sent. */
-int tlsShutdownBounded(SSL *ssl, int fd, int sendTimeoutMs, int peerTimeoutMs, const volatile int *stopRequested)
+int tlsShutdownBounded(SSL *ssl, int fd, int sendTimeoutMs, int peerTimeoutMs, const _Atomic int *stopRequested)
 {
     long long int deadline;
     int flags;

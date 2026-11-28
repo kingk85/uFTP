@@ -45,6 +45,7 @@
 #include "library/errorHandling.h"
 #include "library/daemon.h"
 #include "library/log.h"
+#include "library/serverHelpers.h"
 
 #include "ftpServer.h"
 #include "ftpData.h"
@@ -118,10 +119,212 @@ static int isCommandByte(struct clientData *client, unsigned char byte)
     }
 }
 
+static void forgetRename(clientDataType *client)
+{
+    cleanDynamicStringDataType(&client->renameFromFile, 0, &client->memoryTable);
+    cleanDynamicStringDataType(&client->renameFromFileWd, 0, &client->memoryTable);
+}
+
+/* What a command that ended means for the client: the answer of an unknown command, the activity time, a failed write. */
+static void commandIsFinished(ftpDataType *ftpData, int sock, int commandProcessStatus)
+{
+    if (commandProcessStatus == FTP_COMMAND_NOT_RECONIZED)
+    {
+        int returnCode = socketPrintf(ftpData, sock, "s", "500 Unknown command\r\n");
+        if (returnCode < 0)
+        {
+            ftpData->clients[sock].closeTheClient = 1;
+        }
+        LOGF("%sCommand not supported", LOG_DEBUG_PREFIX);
+    }
+    else if (commandProcessStatus == FTP_COMMAND_PROCESSED)
+    {
+        ftpData->clients[sock].lastActivityTimeStamp = (int)time(NULL);
+    }
+    else if (commandProcessStatus == FTP_COMMAND_PROCESSED_WRITE_ERROR)
+    {
+        ftpData->clients[sock].closeTheClient = 1;
+        my_printf("\n Write error WARNING!");
+    }
+}
+
+/* The bytes that a client has sent: split in commands, each one processed. When a command goes to a thread of its own (FTP_COMMAND_DEFERRED) the
+   bytes after it are kept (pendingInput) and processed when it ends, so that the commands of a client stay in order. */
+static void consumeClientBytes(ftpDataType *ftpData, int sock, const char *bytes, int length)
+{
+    int i = 0;
+    int commandProcessStatus = 0;
+    clientDataType *client = &ftpData->clients[sock];
+
+    for (i = 0; i < length; i++)
+    {
+        /* A reply could not be written (the client does not read): the client is going to be closed,
+           and every command of the same buffer that followed waited again for the write, up to the
+           timeout each, with the whole server stopped (a client that sends HELP a few hundred times
+           and reads nothing stopped it for about a minute). */
+        if (client->closeTheClient == 1)
+        {
+            break;
+        }
+
+        if (isCommandByte(client, (unsigned char)bytes[i]) == 0)
+        {
+            continue;
+        }
+
+        /* the rest of a line that was too long is not a command */
+        if (client->discardLine == 1)
+        {
+            if (bytes[i] == '\n')
+            {
+                client->discardLine = 0;
+            }
+            continue;
+        }
+
+        if (client->commandIndex < CLIENT_COMMAND_STRING_SIZE)
+        {
+            if (bytes[i] != '\r' && bytes[i] != '\n')
+            {
+                client->theCommandReceived[client->commandIndex++] = bytes[i];
+            }
+
+            if (bytes[i] == '\n')
+            {
+                client->socketCommandReceived = 1;
+                commandProcessStatus = processCommand(sock, ftpData);
+
+                if (commandProcessStatus == FTP_COMMAND_DEFERRED)
+                {
+                    int rest = length - (i + 1);
+
+                    if (rest > 0)
+                    {
+                        char *kept = (char *)malloc((size_t)client->pendingInputLength + (size_t)rest);
+
+                        if (kept == NULL)
+                        {
+                            client->closeTheClient = 1;
+                        }
+                        else
+                        {
+                            if (client->pendingInputLength > 0)
+                                memcpy(kept, client->pendingInput, (size_t)client->pendingInputLength);
+                            memcpy(kept + client->pendingInputLength, bytes + i + 1, (size_t)rest);
+                            free(client->pendingInput);
+                            client->pendingInput = kept;
+                            client->pendingInputLength += rest;
+                        }
+                    }
+                    return;
+                }
+
+                commandIsFinished(ftpData, sock, commandProcessStatus);
+            }
+        }
+        else
+        {
+            //Command overflow can't be processed
+            int returnCode;
+            client->commandIndex = 0;
+            forgetRename(client);
+            client->discardLine = (bytes[i] != '\n');
+            memset(client->theCommandReceived, 0, CLIENT_COMMAND_STRING_SIZE+1);
+            returnCode = socketPrintf(ftpData, sock, "s", "500 Unknown command\r\n");
+            if (returnCode <= 0)
+            {
+                client->closeTheClient = 1;
+            }
+            my_printf("\n Command too long, the line is thrown away.");
+        }
+    }
+}
+
+/* What the client sent after a command that was put aside, now that it has ended (it can put another one aside) */
+static void processPendingInput(ftpDataType *ftpData, int sock)
+{
+    clientDataType *client = &ftpData->clients[sock];
+    char *pending = client->pendingInput;
+    int pendingLength = client->pendingInputLength;
+
+    client->pendingInput = NULL;
+    client->pendingInputLength = 0;
+
+    if (pending != NULL)
+    {
+        if (client->closeTheClient == 0)
+            consumeClientBytes(ftpData, sock, pending, pendingLength);
+        free(pending);
+    }
+}
+
+/* The thread of a slow command has ended: the control thread finishes the command as if it had just run it, gives the client its input again
+   and processes what the client sent meanwhile (which can start another slow command). */
+static void completeSlowJob(ftpDataType *ftpData, int sock)
+{
+    clientDataType *client = &ftpData->clients[sock];
+    int status, kind = client->jobKind;
+    joinSlowJob(ftpData, sock);
+    status = client->jobResult;
+
+    if (kind == SLOW_JOB_PAM)
+    {
+        /* PASS runs again, now with the answer of PAM */
+        client->pamStage = 2;
+        status = parseCommandPass(ftpData, sock);
+        client->pamStage = 0;
+    }
+    else if (kind == SLOW_JOB_HOOK)
+    {
+        /* the same with the answer of the authentication hook */
+        client->hookStage = 2;
+        status = parseCommandPass(ftpData, sock);
+        client->hookStage = 0;
+    }
+    else if (kind == SLOW_JOB_PASSWORD)
+    {
+        /* the same with the answer of the check of the password */
+        client->passwordStage = 2;
+        status = parseCommandPass(ftpData, sock);
+        client->passwordStage = 0;
+    }
+
+    /* PASS goes on with another check (PAM, then the hook, then the password) in its own thread: the command stays where it is. It used to be
+       cleared here, and a user that the hook accepted after PAM had refused it was answered 530. */
+    if (status == FTP_COMMAND_DEFERRED)
+        return;
+
+    client->commandIndex = 0;
+    memset(client->theCommandReceived, 0, CLIENT_COMMAND_STRING_SIZE+1);
+    client->lastActivityTimeStamp = (int)time(NULL);
+    fdResume(ftpData, sock);
+
+    commandIsFinished(ftpData, sock, status);
+    processPendingInput(ftpData, sock);
+}
+
+/* The data worker that a command was waiting for has ended: the command, still in theCommandReceived, is run again from its beginning
+   (it had done nothing yet, see replaceDataWorker), then what the client sent meanwhile. */
+static void resumeCommand(ftpDataType *ftpData, int sock)
+{
+    int status;
+
+    fdResume(ftpData, sock);
+    ftpData->clients[sock].resumedCommand = 1;
+    dataWorkerIsNotAwaited(ftpData, sock);
+    status = processCommand(sock, ftpData);
+    ftpData->clients[sock].resumedCommand = 0;
+
+    /* not expected: the worker has been joined, there is no other to wait for; a slow command can follow */
+    if (status == FTP_COMMAND_DEFERRED)
+        return;
+
+    commandIsFinished(ftpData, sock, status);
+    processPendingInput(ftpData, sock);
+}
+
 void evaluateControlChannel(ftpDataType *ftpData)
 {
-    int returnCode = 0;
-
     //Update watchdog timer
    	updateWatchDogTime((int)time(NULL));
 
@@ -150,14 +353,16 @@ void evaluateControlChannel(ftpDataType *ftpData)
         /* close the connection if quit flag has been set */
         if (ftpData->clients[processingSock].closeTheClient == 1)
         {
-            closeClient(ftpData, processingSock);
+            /* not while a thread of the client is running: it would have to be waited for, with every client */
+            (void)closeClientIfPossible(ftpData, processingSock);
             continue;
         }
 
         /* Check if there are client pending connections, accept the connection if possible otherwise reject */  
-        if ((returnCode = evaluateClientSocketConnection(ftpData)) == 1)
+        if (evaluateClientSocketConnection(ftpData) == 1)
         {
-            break;
+            /* one for each turn, and the clients are served in the same turn: they used to wait until there was nobody to accept */
+            ftpData->connectionData.mainSocketReady = 0;
         }
 
         /* no data to check client is not connected, continue to check other clients */
@@ -167,13 +372,29 @@ void evaluateControlChannel(ftpDataType *ftpData)
             continue;
         }
 
+        /* a command waits for the end of the data worker: this client is not read until it has ended */
+        if (ftpData->clients[processingSock].waitingForWorker == 1)
+        {
+            if (dataWorkerHasEnded(ftpData, processingSock, 0) == 1)
+                resumeCommand(ftpData, processingSock);
+            continue;
+        }
+
+        /* a slow command is running in its own thread: this client is not read until it has ended */
+        if (ftpData->clients[processingSock].jobRunning == 1)
+        {
+            if (__atomic_load_n(&ftpData->clients[processingSock].jobFinished, __ATOMIC_ACQUIRE) == 1)
+                completeSlowJob(ftpData, processingSock);
+            continue;
+        }
+
         if (ftpData->clients[processingSock].socketEventReady == 1)
         {
 
         #ifdef OPENSSL_ENABLED
             if (ftpData->clients[processingSock].tlsIsNegotiating == 1)
             {
-                returnCode = SSL_accept(ftpData->clients[processingSock].ssl);
+                int returnCode = SSL_accept(ftpData->clients[processingSock].ssl);
 
                 if (returnCode <= 0)
                 {
@@ -262,8 +483,13 @@ void evaluateControlChannel(ftpDataType *ftpData)
             if (ftpData->clients[processingSock].tlsIsEnabled == 1)
             {
                 #ifdef OPENSSL_ENABLED
-                /* the worker may be writing a reply on the same SSL object */
-                pthread_mutex_lock(&ftpData->clients[processingSock].writeMutex);
+                /* the worker may be writing a reply on the same SSL object: this client is read at the next turn, the others are
+                   not kept waiting (a short pause, because its socket stays readable) */
+                if (pthread_mutex_trylock(&ftpData->clients[processingSock].writeMutex) != 0)
+                {
+                    poll(NULL, 0, 1);
+                    continue;
+                }
                 ftpData->clients[processingSock].bufferIndex = SSL_read(ftpData->clients[processingSock].ssl, ftpData->clients[processingSock].buffer, CLIENT_BUFFER_STRING_SIZE);
                 pthread_mutex_unlock(&ftpData->clients[processingSock].writeMutex);
                 #endif
@@ -277,7 +503,7 @@ void evaluateControlChannel(ftpDataType *ftpData)
         if ((ftpData->clients[processingSock].bufferIndex) == 0)
         {
             setCloseReason(ftpData, processingSock, "closed by the client");
-            closeClient(ftpData, processingSock);
+            (void)closeClientIfPossible(ftpData, processingSock);
         }
         else if (ftpData->clients[processingSock].bufferIndex < 0)
         {
@@ -319,74 +545,7 @@ void evaluateControlChannel(ftpDataType *ftpData)
         //Some commands has been received
         if (ftpData->clients[processingSock].bufferIndex > 0)
         {
-            int i = 0;
-            int commandProcessStatus = 0;
-            for (i = 0; i < ftpData->clients[processingSock].bufferIndex; i++)
-            {
-                /* A reply could not be written (the client does not read): the client is going to be closed,
-                   and every command of the same buffer that followed waited again for the write, up to the
-                   timeout each, with the whole server stopped (a client that sends HELP a few hundred times
-                   and reads nothing stopped it for about a minute). */
-                if (ftpData->clients[processingSock].closeTheClient == 1)
-                {
-                    break;
-                }
-
-                if (isCommandByte(&ftpData->clients[processingSock], (unsigned char)ftpData->clients[processingSock].buffer[i]) == 0)
-                {
-                    continue;
-                }
-
-                if (ftpData->clients[processingSock].commandIndex < CLIENT_COMMAND_STRING_SIZE)
-                {
-                    if (ftpData->clients[processingSock].buffer[i] != '\r' && ftpData->clients[processingSock].buffer[i] != '\n')
-                    {
-                        ftpData->clients[processingSock].theCommandReceived[ftpData->clients[processingSock].commandIndex++] = ftpData->clients[processingSock].buffer[i];
-                    }
-
-                    if (ftpData->clients[processingSock].buffer[i] == '\n') 
-                        {
-                            ftpData->clients[processingSock].socketCommandReceived = 1;
-                            //my_printf("\n Processing the command: %s", ftpData->clients[processingSock].theCommandReceived);
-                            commandProcessStatus = processCommand(processingSock, ftpData);
-                            //Echo unrecognized commands
-                            if (commandProcessStatus == FTP_COMMAND_NOT_RECONIZED) 
-                            {
-                                int returnCode = 0;
-                                returnCode = socketPrintf(ftpData, processingSock, "s", "500 Unknown command\r\n");
-                                if (returnCode < 0)
-                                {
-                                    ftpData->clients[processingSock].closeTheClient = 1;
-                                }
-                                my_printf("\n COMMAND NOT SUPPORTED ********* %s", ftpData->clients[processingSock].buffer);
-                                LOGF("%sCommand not supported: %s", LOG_DEBUG_PREFIX, ftpData->clients[processingSock].buffer);
-                            }
-                            else if (commandProcessStatus == FTP_COMMAND_PROCESSED)
-                            {
-                                ftpData->clients[processingSock].lastActivityTimeStamp = (int)time(NULL);
-                            }
-                            else if (commandProcessStatus == FTP_COMMAND_PROCESSED_WRITE_ERROR)
-                            {
-                                ftpData->clients[processingSock].closeTheClient = 1;
-                                my_printf("\n Write error WARNING!");
-                            }
-                        }
-                }
-                else
-                {
-                    //Command overflow can't be processed
-                    int returnCode;
-                    ftpData->clients[processingSock].commandIndex = 0;
-                    memset(ftpData->clients[processingSock].theCommandReceived, 0, CLIENT_COMMAND_STRING_SIZE+1);
-                    returnCode = socketPrintf(ftpData, processingSock, "s", "500 Unknown command\r\n");
-                    if (returnCode <= 0) 
-                    {
-                        ftpData->clients[processingSock].closeTheClient = 1;
-                    }
-                    my_printf("\n Command too long closing the client.");
-                    break;
-                }
-            }
+            consumeClientBytes(ftpData, processingSock, ftpData->clients[processingSock].buffer, ftpData->clients[processingSock].bufferIndex);
             memset(ftpData->clients[processingSock].buffer, 0, CLIENT_BUFFER_STRING_SIZE+1);
         }
     }
@@ -432,6 +591,30 @@ static int isTransferCommand(int processingElement, ftpDataType *ftpData)
     return 0;
 }
 
+/* The commands that read a lot (a whole file, a whole directory): HASH and the X checksums (when they are on), STAT of a path. */
+static int commandIsSlow(const char *name, ftpDataType *ftpData, int sock)
+{
+    const char *argument;
+
+    if (strcmp(name, "HASH") == 0 || strcmp(name, "XCRC") == 0 || strcmp(name, "XMD5") == 0 || strcmp(name, "XSHA1") == 0 || strcmp(name, "XSHA256") == 0)
+        return ftpData->ftpParameters.hashMaxSizeMb > 0;
+
+    /* SITE RUN makes the output files of the job before its reply */
+    if (strcmp(name, "SITE") == 0)
+    {
+        argument = getFtpCommandArg("SITE", ftpData->clients[sock].theCommandReceived, 0);
+        return ftpData->ftpParameters.siteCommandCount > 0 && argument != NULL && strncasecmp(argument, "RUN", 3) == 0 && (argument[3] == ' ' || argument[3] == '\0');
+    }
+
+    if (strcmp(name, "STAT") == 0)
+    {
+        argument = getFtpCommandArg("STAT", ftpData->clients[sock].theCommandReceived, 1);
+        return argument != NULL && *argument != '\0';
+    }
+
+    return 0;
+}
+
 static int processCommand(int processingElement, ftpDataType *ftpData)
 {
     //command handler structure
@@ -469,6 +652,12 @@ static int processCommand(int processingElement, ftpDataType *ftpData)
         {"DELE", parseCommandDele},
         {"OPTS", parseCommandOpts},
         {"MDTM", parseCommandMdtm},
+        {"MFMT", parseCommandMfmt},
+        {"HASH", parseCommandHash},
+        {"XCRC", parseCommandXcrc},
+        {"XMD5", parseCommandXmd5},
+        {"XSHA1", parseCommandXsha1},
+        {"XSHA256", parseCommandXsha256},
         {"NLST", parseCommandNlst},
         {"MLSD", parseCommandMlsd},
         {"MLST", parseCommandMlst},
@@ -505,6 +694,14 @@ static int processCommand(int processingElement, ftpDataType *ftpData)
             commandIndex = i;
             break;
         }
+    }
+
+    /* RFC 959: RNTO comes right after RNFR. A client that only asks whether the connection is alive in between does no harm; with any other command
+       the name of RNFR is forgotten, and an RNTO sent by mistake later does not move a file. */
+    if (commandIndex == -1 || (strcmp(commandMap[commandIndex].command, "RNTO") != 0 && strcmp(commandMap[commandIndex].command, "NOOP") != 0 &&
+                               strcmp(commandMap[commandIndex].command, "STAT") != 0))
+    {
+        forgetRename(&ftpData->clients[processingElement]);
     }
 
     if (commandIndex == -1)
@@ -547,8 +744,100 @@ static int processCommand(int processingElement, ftpDataType *ftpData)
         return 1;
     }
 
+    /* PERMISSIONS_n / READ_ONLY_n: the commands that need a permission. STOR, APPE and SITE CHMOD check theirs in their own function (STOR needs
+       upload or overwrite depending on the file). */
+    if (ftpData->clients[processingElement].login.userLoggedIn == 1)
+    {
+        const char *name = commandMap[commandIndex].command;
+        unsigned int needed = 0;
+        const char *whatItDoes = NULL;
+
+        if (strcmp(name, "LIST") == 0 || strcmp(name, "NLST") == 0 || strcmp(name, "MLSD") == 0 || strcmp(name, "MLST") == 0)
+        {
+            needed = USER_PERMISSION_LIST;
+            whatItDoes = "list directories";
+        }
+        else if (strcmp(name, "STAT") == 0)
+        {
+            /* STAT without a path is the status of the server: it shows nothing of the files */
+            const char *argument = ftpData->clients[processingElement].theCommandReceived + strlen("STAT");
+
+            while (*argument == ' ')
+                argument++;
+            if (*argument != '\0')
+            {
+                needed = USER_PERMISSION_LIST;
+                whatItDoes = "list directories";
+            }
+        }
+        else if (strcmp(name, "RETR") == 0 || strcmp(name, "HASH") == 0 || strcmp(name, "XCRC") == 0 || strcmp(name, "XMD5") == 0 ||
+                 strcmp(name, "XSHA1") == 0 || strcmp(name, "XSHA256") == 0)
+        {
+            /* a checksum tells what is in the file: it needs the same permission as reading it */
+            needed = USER_PERMISSION_DOWNLOAD;
+            whatItDoes = "download files";
+        }
+        else if (strcmp(name, "SIZE") == 0 || strcmp(name, "MDTM") == 0)
+        {
+            needed = USER_PERMISSION_LIST | USER_PERMISSION_DOWNLOAD;
+            whatItDoes = "see the files (list or download)";
+        }
+        else if (strcmp(name, "MFMT") == 0)
+        {
+            needed = USER_PERMISSION_OVERWRITE;
+            whatItDoes = "change the date of files";
+        }
+        else if (strcmp(name, "DELE") == 0 || strcmp(name, "RMD") == 0 || strcmp(name, "XRMD") == 0)
+        {
+            needed = USER_PERMISSION_DELETE;
+            whatItDoes = "delete files and directories";
+        }
+        else if (strcmp(name, "RNFR") == 0 || strcmp(name, "RNTO") == 0)
+        {
+            needed = USER_PERMISSION_RENAME;
+            whatItDoes = "rename files";
+        }
+        else if (strcmp(name, "MKD") == 0 || strcmp(name, "XMKD") == 0)
+        {
+            needed = USER_PERMISSION_MKDIR;
+            whatItDoes = "create directories";
+        }
+
+        if (needed != 0 && replyIfNotPermitted(ftpData, processingElement, needed, name, whatItDoes, &toReturn) == 1)
+        {
+            ftpData->clients[processingElement].commandIndex = 0;
+            memset(ftpData->clients[processingElement].theCommandReceived, 0, CLIENT_COMMAND_STRING_SIZE+1);
+            return toReturn;
+        }
+    }
+
     my_printf("\n%s COMMAND RECEIVED", commandMap[commandIndex].command);
+
+    /* The commands that can take seconds run in a thread of their own: the others are not kept waiting. */
+    if (commandIsSlow(commandMap[commandIndex].command, ftpData, processingElement))
+    {
+        if (startSlowJob(ftpData, processingElement, SLOW_JOB_HANDLER, (int (*)(ftpDataType *, int))commandMap[commandIndex].handler) == 0)
+        {
+            fdPause(ftpData, processingElement);
+            return FTP_COMMAND_DEFERRED;
+        }
+
+        /* too many at the same time: it was done here, with every client waiting. The client stays and tries again later. */
+        toReturn = (socketPrintf(ftpData, processingElement, "s", "450 Server busy, try again later.\r\n") <= 0) ?
+            FTP_COMMAND_PROCESSED_WRITE_ERROR : FTP_COMMAND_PROCESSED;
+        ftpData->clients[processingElement].commandIndex = 0;
+        memset(ftpData->clients[processingElement].theCommandReceived, 0, CLIENT_COMMAND_STRING_SIZE+1);
+        return toReturn;
+    }
+
     toReturn = ((int (*)(ftpDataType *, int))commandMap[commandIndex].handler)(ftpData, processingElement);
+
+    if (toReturn == FTP_COMMAND_DEFERRED)
+    {
+        /* PASS with PAM: the check runs in a thread (startSlowJob was called by the handler) */
+        fdPause(ftpData, processingElement);
+        return toReturn;
+    }
 
     ftpData->clients[processingElement].commandIndex = 0;
     memset(ftpData->clients[processingElement].theCommandReceived, 0, CLIENT_COMMAND_STRING_SIZE+1);

@@ -1,0 +1,6 @@
+# PAM service of uFTP: /etc/pam.d/uftp (the package uftpserver installs it as /etc/pam.d/uftpserver), used with  PAM_SERVICE_NAME = uftp  and  ENABLE_PAM_AUTH = true  (a build with PAM).
+# Debian and Ubuntu: the same checks as the other services of the system.
+@include common-auth
+@include common-account
+# To let only the members of a group log in to the FTP server (the group "ftpusers" here), add before the lines above:
+#auth     required   pam_succeed_if.so user ingroup ftpusers

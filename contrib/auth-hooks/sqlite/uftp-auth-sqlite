@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""uFTP authentication hook: users in a SQLite database, passwords as PBKDF2 hashes.
+
+  uftp-auth-sqlite auth                         the hook (uFTP runs this; name and password on stdin)
+  uftp-auth-sqlite init                         create the database and the table
+  uftp-auth-sqlite add NAME HOME [key=value..]  add or change a user (asks the password; or reads it from stdin)
+  uftp-auth-sqlite remove NAME | disable NAME | enable NAME | list
+
+Settings in uftp-auth-sqlite.conf next to the script:  database = /etc/uftp/users.db   (default)
+Table users(name, password_hash, home, enabled, readonly, permissions, max_connections, max_download_speed, max_upload_speed, owner_user, owner_group,
+            allow_from, deny_from, umask)
+"""
+import base64
+import hashlib
+import hmac
+import os
+import re
+import sqlite3
+import sys
+
+NAME = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
+PERMISSIONS = {"list", "download", "upload", "overwrite", "delete", "rename", "mkdir", "chmod", "run", "all", "none"}
+INTEGERS = ("readonly", "max_connections", "max_download_speed", "max_upload_speed")
+TEXTS = ("permissions", "owner_user", "owner_group", "allow_from", "deny_from", "umask")
+DUMMY = "$pbkdf2-sha256$100000$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+SCHEMA = """CREATE TABLE IF NOT EXISTS users (
+    name TEXT PRIMARY KEY, password_hash TEXT NOT NULL, home TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+    readonly INTEGER, permissions TEXT, max_connections INTEGER, max_download_speed INTEGER, max_upload_speed INTEGER,
+    owner_user TEXT, owner_group TEXT, allow_from TEXT, deny_from TEXT, umask TEXT)"""
+
+
+def conf():
+    values = {}
+    path = os.path.abspath(__file__) + ".conf"
+    if os.path.exists(path):
+        for line in open(path):
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip()
+    return values
+
+
+def ab64(data):
+    return base64.b64encode(data).decode().rstrip("=").replace("+", ".")
+
+
+def unab64(text):
+    return base64.b64decode(text.replace(".", "+") + "=" * (-len(text) % 4))
+
+
+def make_hash(password, iterations=100000):
+    salt = os.urandom(16)
+    return "$pbkdf2-sha256$%d$%s$%s" % (iterations, ab64(salt), ab64(hashlib.pbkdf2_hmac("sha256", password.encode(), salt, iterations)))
+
+
+def verify(stored, password):
+    try:
+        _, scheme, iterations, salt, digest = stored.split("$")
+        return scheme == "pbkdf2-sha256" and hmac.compare_digest(hashlib.pbkdf2_hmac("sha256", password.encode(), unab64(salt), int(iterations)), unab64(digest))
+    except (ValueError, TypeError):
+        return False
+
+
+def hook(database):
+    name = sys.stdin.readline().rstrip("\n")
+    password = sys.stdin.readline().rstrip("\n")
+    if not NAME.match(name):                      # the name comes from the client: nothing else is looked at before this
+        sys.exit(1)
+    connection = sqlite3.connect("file:%s?mode=ro" % database, uri=True, timeout=2)
+    row = connection.execute("SELECT password_hash, home, readonly, permissions, max_connections, max_download_speed, max_upload_speed, owner_user, owner_group, "
+                             "allow_from, deny_from, umask "
+                             "FROM users WHERE name = ? AND enabled = 1", (name,)).fetchone()
+    ok = verify(row[0] if row else DUMMY, password)           # the same work for a name that does not exist
+    if not row or not ok:
+        sys.stderr.write("refused\n")
+        sys.exit(1)
+    print("home=" + row[1])
+    for key, value in zip(("readonly", "permissions", "max_connections", "max_download_speed", "max_upload_speed", "owner_user", "owner_group",
+                           "allow_from", "deny_from", "umask"), row[2:]):
+        if value is not None and value != "" and not (key == "readonly" and not value):
+            print("%s=%s" % (key, value))
+    sys.exit(0)
+
+
+def main():
+    database = conf().get("database", "/etc/uftp/users.db")
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    if command == "auth":
+        hook(database)
+        return
+    connection = sqlite3.connect(database, timeout=5)
+    if command == "init":
+        connection.execute(SCHEMA)
+        os.chmod(database, 0o600)
+    elif command == "add" and len(sys.argv) >= 4 and NAME.match(sys.argv[2]):
+        values = {}
+        for pair in sys.argv[4:]:
+            key, _, value = pair.partition("=")
+            if key not in INTEGERS + TEXTS:
+                sys.exit("not an attribute: " + pair)
+            if key == "permissions" and not set(value.split(",")) <= PERMISSIONS:
+                sys.exit("not a list of permissions: " + pair)
+            values[key] = int(value) if key in INTEGERS else value
+        if sys.stdin.isatty():
+            import getpass
+            password = getpass.getpass("Password: ")
+        else:
+            password = sys.stdin.readline().rstrip("\n")
+        columns = ["name", "password_hash", "home"] + list(values)
+        connection.execute("INSERT OR REPLACE INTO users (%s, enabled) VALUES (%s, 1)" % (", ".join(columns), ", ".join("?" * len(columns))),
+                           [sys.argv[2], make_hash(password), sys.argv[3]] + list(values.values()))
+    elif command in ("remove", "disable", "enable") and len(sys.argv) == 3:
+        if command == "remove":
+            connection.execute("DELETE FROM users WHERE name = ?", (sys.argv[2],))
+        else:
+            connection.execute("UPDATE users SET enabled = ? WHERE name = ?", (1 if command == "enable" else 0, sys.argv[2]))
+    elif command == "list":
+        for row in connection.execute("SELECT name, home, enabled FROM users ORDER BY name"):
+            print(*row)
+    else:
+        sys.exit(__doc__)
+    connection.commit()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as error:              # any other failure is "not available" (3), never "refused" (1) or "accepted"
+        sys.stderr.write("error: %s\n" % error)
+        sys.exit(3)

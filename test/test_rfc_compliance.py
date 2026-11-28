@@ -910,7 +910,7 @@ class HashedPasswordTests(unittest.TestCase):
     def test_the_tool_makes_hashes_the_server_accepts(self):
         if not self.openssl:
             self.skipTest("uFTP was built without OpenSSL support")
-        for options, iterations in (((), 100000), (("--iterations", "2000"), 2000)):
+        for options, iterations in (((), 600000), (("--iterations", "2000"), 2000)):
             result = self.hash_with_the_tool("made by the tool", *options)
             self.assertEqual(result.returncode, 0, result.stderr)
             line = result.stdout.decode().strip()
@@ -1785,6 +1785,13 @@ class HomeJailTests(RFCTestCase):
         self.assertEqual(sorted(os.listdir(self.sibling)), ["secret.txt"])
         self.assertEqual(self.mode(self.sibling_file), 0o600)
 
+    def test_dele_removes_a_link_to_a_directory_not_the_directory(self):
+        c = self.connect()
+        self.assertReply(c, "DELE link_to_dir", 250)
+        self.assertFalse(os.path.lexists(os.path.join(server.home, "link_to_dir")))
+        self.assertTrue(os.path.isdir(self.sibling))
+        self.assertTrue(os.path.isfile(self.sibling_file))
+
     def test_dangling_link_pointing_outside(self):
         c = self.connect()
         self.assertEqual(c.upload("STOR dangling_out", c.pasv(), b"created"), 550)
@@ -1809,6 +1816,13 @@ class HomeJailTests(RFCTestCase):
         os.symlink("real_dir", os.path.join(server.home, "dir_link"))
         os.symlink("real_dir/inner.txt", os.path.join(server.home, "file_link"))
         c = self.connect()
+        code, listing = c.download("LIST", c.pasv())
+        self.assertEqual(code, 226)
+        listing = listing.decode().splitlines()
+        for link, target in (("dir_link", "real_dir"), ("file_link", "real_dir/inner.txt")):
+            line = next((entry for entry in listing if entry.endswith(link + " -> " + target)), None)
+            self.assertIsNotNone(line, listing)
+            self.assertTrue(line.startswith("l"), line)
         self.assertEqual(c.download("RETR file_link", c.pasv()), (226, b"inner"))
         self.assertReply(c, "SITE CHMOD 640 file_link", 200)
         self.assertEqual(self.mode(os.path.join(server.home, "real_dir", "inner.txt")), 0o640)
@@ -2569,7 +2583,7 @@ class ActiveModeTlsTests(RFCTestCase):
     def test_protected_download_handshake_before_the_command(self):
         self.make_file("active-tls.txt", b"protected, active mode")
         c = self.protected_session()
-        data = tls_client_context().wrap_socket(self.open_active(c), server_hostname=HOST)
+        data = c.data_tls(raw=self.open_active(c))
         self.assertEqual(c.download("RETR active-tls.txt", data), (226, b"protected, active mode"))
 
     def test_protected_download_handshake_after_the_150(self):
@@ -2578,7 +2592,7 @@ class ActiveModeTlsTests(RFCTestCase):
         c = self.protected_session()
         connection = self.open_active(c)
         self.assertEqual(c.cmd("RETR late.txt")[0], 150)
-        data = tls_client_context().wrap_socket(connection, server_hostname=HOST)
+        data = c.data_tls(raw=connection)
         received = b""
         while True:
             chunk = data.recv(65536)
@@ -2591,7 +2605,7 @@ class ActiveModeTlsTests(RFCTestCase):
 
     def test_protected_upload_with_eprt(self):
         c = self.protected_session()
-        data = tls_client_context().wrap_socket(self.open_active(c, "EPRT"), server_hostname=HOST)
+        data = c.data_tls(raw=self.open_active(c, "EPRT"))
         self.assertEqual(c.cmd("STOR uploaded.txt")[0], 150)
         data.sendall(b"uploaded in active mode")
         data.unwrap().close()
@@ -2602,11 +2616,11 @@ class ActiveModeTlsTests(RFCTestCase):
     def test_protected_listing_and_a_second_transfer_on_the_same_session(self):
         self.make_file("one.txt", b"1")
         c = self.protected_session()
-        data = tls_client_context().wrap_socket(self.open_active(c), server_hostname=HOST)
+        data = c.data_tls(raw=self.open_active(c))
         code, listing = c.download("LIST", data)
         self.assertEqual(code, 226)
         self.assertIn(b"one.txt", listing)
-        data = tls_client_context().wrap_socket(self.open_active(c), server_hostname=HOST)
+        data = c.data_tls(raw=self.open_active(c))
         self.assertEqual(c.download("RETR one.txt", data), (226, b"1"))
         self.assertEqual(c.cmd("NOOP")[0], 200)
 
@@ -2653,6 +2667,12 @@ class TlsTests(RFCTestCase):
         c.login()
         self.assertReply(c, "PWD", 257)
 
+    def test_auth_tls_is_refused_when_tls_is_already_active(self):
+        c = self.connect(login=False)
+        c.start_tls()
+        self.assertReply(c, "AUTH TLS", 534)
+        self.assertReply(c, "NOOP", 200)      # the protected control connection still works
+
     # ---- an accepted AUTH resets the session (RFC 4217 section 4.2) ----
 
     def test_pass_after_auth_needs_a_new_user(self):
@@ -2674,7 +2694,11 @@ class TlsTests(RFCTestCase):
         c.login()
         self.assertReply(c, "RETR secret.txt", 425)
         data.settimeout(3)
-        self.assertEqual(data.recv(100), b"", "the pre-AUTH data connection was not closed")
+        try:
+            received = data.recv(100)
+        except ConnectionResetError:            # closed before the server accepted it
+            received = b""
+        self.assertEqual(received, b"", "the pre-AUTH data connection was not closed")
 
     def test_active_data_connection_from_before_auth_is_dropped(self):
         self.make_file("secret.txt", b"POST-TLS-SECRET")
@@ -2739,6 +2763,7 @@ class TlsTests(RFCTestCase):
         c.login()
         self.assertReply(c, "PBSZ 0", 200)
         self.assertReply(c, "PROT P", 200)
+        c.tls_session_before_ccc = c.sock.session       # the data connection still resumes it after CCC
         self.assertReply(c, "CCC", 200)
         c.sock = c.sock.unwrap()                 # both TLS close_notify exchanged
         c.file = c.sock.makefile("rb")
@@ -2860,8 +2885,7 @@ class TlsTests(RFCTestCase):
         self.assertTrue(raw.recv(100).startswith(b"257"))
 
     def test_auth_again_after_ccc(self):
-        """A new AUTH TLS after CCC: the server answered 234 and then failed the handshake,
-        because the TLS object of the connection had already been shut down."""
+        """After CCC, AUTH TLS starts a fresh handshake and requires a new FTP login."""
         c = self.connect(login=False)
         c.start_tls()
         c.login()
@@ -2878,7 +2902,7 @@ class TlsTests(RFCTestCase):
         self.make_file("after_ccc.txt", b"protected again")
         data = c.pasv()
         self.assertReply(c, "RETR after_ccc.txt", 150)
-        data = tls_client_context().wrap_socket(data, server_hostname=HOST)
+        data = c.data_tls(raw=data)
         received = b""
         while True:
             chunk = data.recv(65536)
@@ -2902,10 +2926,7 @@ class TlsTests(RFCTestCase):
         self.assertReply(c, "PROT C", 503)
         data = c.pasv()
         self.assertReply(c, "RETR secret.txt", 150)
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        data = context.wrap_socket(data)         # fails if the server sends clear text
+        data = c.data_tls(raw=data, session=c.tls_session_before_ccc)         # fails if the server sends clear text
         received = b""
         while True:
             chunk = data.recv(65536)
@@ -2941,10 +2962,7 @@ class TlsTests(RFCTestCase):
         c.login()
         self.assertReply(c, "PBSZ 0", 200)
         self.assertReply(c, "PROT P", 200)
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        return c, context
+        return c, c.tls_context
 
     def test_protected_data_connection(self):
         """PROT P: the passive data connection is TLS too (RFC 4217 section 9)."""
@@ -2953,7 +2971,7 @@ class TlsTests(RFCTestCase):
 
         data = c.pasv()
         self.assertReply(c, "STOR secret.bin", 150)
-        data = context.wrap_socket(data)
+        data = c.data_tls(raw=data, context=context)
         data.sendall(payload)
         data.unwrap().close()
         self.assertEqual(c.read_reply()[0], 226)
@@ -2962,7 +2980,7 @@ class TlsTests(RFCTestCase):
 
         data = c.epsv()
         self.assertReply(c, "RETR secret.bin", 150)
-        data = context.wrap_socket(data)
+        data = c.data_tls(raw=data, context=context)
         received = b""
         while len(received) < len(payload):
             chunk = data.recv(65536)
@@ -2974,7 +2992,19 @@ class TlsTests(RFCTestCase):
         self.assertEqual(received, payload)
 
     def test_protected_data_connection_with_session_reuse(self):
-        """ftplib offers the TLS session of the control connection on the data connection."""
+        """ftplib offers the TLS session of the control connection on the data connection (Python 3.13). The ntransfercmd()
+        of Python 3.12 leaves it out, so it is replaced here with the same code plus the session: the other clients do that."""
+        if "session" not in ftplib.FTP_TLS.ntransfercmd.__code__.co_names:
+            original = ftplib.FTP_TLS.ntransfercmd
+
+            def ntransfercmd(self, cmd, rest=None):
+                conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+                if self._prot_p:
+                    conn = self.context.wrap_socket(conn, server_hostname=self.host, session=self.sock.session)
+                return conn, size
+
+            ftplib.FTP_TLS.ntransfercmd = ntransfercmd
+            self.addCleanup(setattr, ftplib.FTP_TLS, "ntransfercmd", original)
         payload = b"secret payload " * 1000
         ftps = ftplib.FTP_TLS()
         ftps.connect(HOST, PORT, timeout=10)
@@ -3034,7 +3064,7 @@ class TlsTests(RFCTestCase):
         c, context = self.protected_session()
         data = c.pasv()
         self.assertReply(c, "STOR ticket.bin", 150)
-        data = context.wrap_socket(data)
+        data = c.data_tls(raw=data, context=context)
         if data.version() != "TLSv1.3":
             data.close()
             self.skipTest("session tickets after the handshake are a TLS 1.3 matter")
@@ -3067,7 +3097,7 @@ class TlsTests(RFCTestCase):
         c, context = self.protected_session()
         data = c.pasv()
         self.assertReply(c, "MLSD", 150)
-        data = context.wrap_socket(data)
+        data = c.data_tls(raw=data, context=context)
         received = b""
         while True:
             try:
@@ -3084,7 +3114,7 @@ class TlsTests(RFCTestCase):
         self.assertReply(c, "STRU R", 200)
         data = c.pasv()
         self.assertReply(c, "RETR plain.bin", 150)
-        data = context.wrap_socket(data)
+        data = c.data_tls(raw=data, context=context)
         received = b""
         while True:
             try:
@@ -3367,12 +3397,14 @@ class ReviewFixesTests(RFCTestCase):
     def test_listing_of_special_files_and_broken_links_is_stable(self):
         """A FIFO, a socket or a device is neither a file nor a directory: it is not listed. The fields of the entry were
         read without being set, so it was listed or not by chance (and as a regular file of size 0). A broken link is
-        listed, with size 0."""
+        listed with the size of the link itself."""
         os.mkfifo(os.path.join(server.home, "a-fifo"))
         sock = socket.socket(socket.AF_UNIX)
         self.addCleanup(sock.close)
         sock.bind(os.path.join(server.home, "a-socket"))
-        os.symlink("/nonexistent/target", os.path.join(server.home, "a-dead-link"))
+        dead_link = os.path.join(server.home, "a-dead-link")
+        os.symlink("/nonexistent/target", dead_link)
+        link_size = os.lstat(dead_link).st_size
         self.make_file("plain.txt", b"12345")
         c = self.connect()
         for command in ("LIST", "LIST -a", "STAT ."):
@@ -3388,7 +3420,7 @@ class ReviewFixesTests(RFCTestCase):
             self.assertNotIn("a-socket", names, command)
             link = [line for line in lines if " a-dead-link" in line]
             self.assertEqual(len(link), 1, command)
-            self.assertRegex(link[0], r"^l\S+ +\d+ +\S+ +\S+ +0 ", command)
+            self.assertRegex(link[0], rf"^l\S+ +\d+ +\S+ +\S+ +{link_size} ", command)
         code, data = c.download("NLST", c.pasv())
         self.assertNotIn(b"a-fifo", data)
 

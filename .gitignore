@@ -7,3 +7,15 @@ test.c
 
 # Python cache of the test suite
 __pycache__/
+build/uftpctl
+dist/
+
+# Backup and reject files of patches and builds
+*.orig
+*.rej
+
+# Keys: never commit them
+*.key
+*.kbx
+*.gpg
+*.asc

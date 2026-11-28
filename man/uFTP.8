@@ -1,0 +1,103 @@
+.TH UFTP 8 "2026-11-26" "uFTP 4.4" "System administration"
+.SH NAME
+uFTP \- FTP and FTPS server
+.SH SYNOPSIS
+.B uFTP
+.br
+.B uFTP \-\-check
+.RI [ FILE ]
+.br
+.B uFTP \-\-hash\-password
+.RB [ \-\-iterations
+.IR N ]
+.br
+.B uFTP \-\-split\-users
+.RB [ \-\-apply ]
+.RB [ \-\-config
+.IR FILE ]
+.RB [ \-\-users\-file
+.IR FILE ]
+.br
+.BR "uFTP \-\-version" " | " \-\-help
+.SH DESCRIPTION
+.B uFTP
+serves files over FTP and over FTP with TLS (explicit, AUTH TLS), in passive and active mode, on IPv4 and IPv6.
+Without options it starts the server, with the configuration of
+.I ./uftpd.cfg
+or, if there is none, of
+.IR /etc/uftp/uftpd.cfg .
+See
+.BR uftpd.cfg (5).
+.SH OPTIONS
+.TP
+.BR \-\-check " [" \fIFILE\fR ]
+Read the configuration and check the ports, the certificate, the log folder and the homes, without starting the server and without writing anything.
+Run it as the user of the server. The exit status is 1 if the server can not start.
+.TP
+.B \-\-hash\-password
+Ask for a password (on a terminal twice, otherwise the first line of the input) and print the PBKDF2\-SHA256 hash to write in the configuration.
+.TP
+.B \-\-split\-users
+Say how to move the users to a file of their own
+.RB ( USERS_FILE ),
+with a blank line between the blocks of two users.
+With
+.B \-\-apply
+do it; the old configuration is kept in a
+.I .bak
+file.
+.TP
+.BR \-\-version ", " \-\-help
+Print the version, or a summary of the options.
+.SH SIGNALS
+.TP
+.BR SIGTERM ", " SIGINT
+Orderly stop: no new connections, the clients that are not transferring are closed, the transfers in progress can end within
+.B SHUTDOWN_GRACE_SECONDS
+seconds. A second signal stops the server at once.
+.TP
+.B SIGHUP
+Read the TLS certificate and its key again, and the users (the configuration file and
+.BR USERS_FILE ).
+The connections that are open go on with the certificate they have, and the users that are logged in keep the settings they had; the new settings are
+for the logins that come. If a new certificate is not valid the old one stays in use; if the users can not be read the ones in use stay. The log says
+why. Nothing else of the configuration is read. A server started in the foreground does not stop on SIGHUP (nor when its terminal is closed): use
+Ctrl\-C or SIGTERM.
+.SH FILES
+.TP
+.IR ./uftpd.cfg ", " /etc/uftp/uftpd.cfg
+The configuration. It holds passwords: mode 600, or 640 with the group of the server.
+.TP
+.I uftpLog_YYYY\-MM\-DD
+The log of a day, in
+.BR LOG_FOLDER ;
+.I uftpLog.current
+is a link to the one of today.
+.TP
+.IR /etc/uftp/uftpd.cfg ", " /etc/uftp/tls/
+The Debian and Ubuntu package (uftpserver): the configuration and the certificate. The service
+.B uftpserver
+starts the server as the user
+.I uftp
+in
+.IR /etc/uftp ,
+so this is its
+.IR ./uftpd.cfg .
+Root is blocked
+.RB ( BLOCK_USER_0 " = root)."
+.TP
+.I /etc/pam.d/uftpserver
+The PAM service of the package (PAM is off:
+.BR ENABLE_PAM_AUTH ).
+.TP
+.I /usr/share/doc/uftpserver/examples/
+In the package: authentication hooks, scripts for SITE RUN, fail2ban, certbot, and
+.I systemd/pam\-system\-users.conf
+to run the service as root for PAM with the users of the system.
+.SH EXIT STATUS
+0 after a stop that was asked for; 1 when the server can not start.
+.SH SEE ALSO
+.BR uftpd.cfg (5),
+.BR uftpctl (8)
+.br
+https://www.uftpserver.com/docs/
