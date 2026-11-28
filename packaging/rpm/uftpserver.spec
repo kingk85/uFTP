@@ -43,7 +43,7 @@ install -D -m 0755 build/uFTP %{buildroot}%{_sbindir}/uFTP
 install -D -m 0755 build/uftpctl %{buildroot}%{_sbindir}/uftpctl
 install -D -m 0640 packaging/debian/uftpd.cfg %{buildroot}%{_sysconfdir}/uftp/uftpd.cfg
 install -D -m 0644 contrib/systemd/uftp.service %{buildroot}%{_unitdir}/uftpserver.service
-sed -i 's|/usr/local/sbin/uFTP|/usr/sbin/uFTP|' %{buildroot}%{_unitdir}/uftpserver.service
+sed -i 's|/usr/local/sbin/uFTP|/usr/sbin/uFTP|; s|journalctl -u uftp|journalctl -u uftpserver|; s|systemctl restart uftp|systemctl restart uftpserver|' %{buildroot}%{_unitdir}/uftpserver.service
 install -D -m 0644 contrib/pam/uftp %{buildroot}%{_sysconfdir}/pam.d/uftpserver
 install -D -m 0644 README.md %{buildroot}%{_docdir}/%{name}/README.md
 install -D -m 0644 SECURITY.md %{buildroot}%{_docdir}/%{name}/SECURITY.md

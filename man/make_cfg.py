@@ -101,7 +101,7 @@ out = ['.TH UFTPD.CFG 5 "2026-11-26" "uFTP 4.4" "File formats"', ".SH NAME", "uf
        "The names are written in capitals; an option that is given twice counts the first time, and the log says so.",
        ".PP", "Numbers are whole numbers: a value such as abc or 30s stops the server (it was 0 before 4.4.0, which turned limits off). Boolean values are true and false.",
        "A list or an address that is not valid stops the server too; an option that is not known is written in the log.",
-       "The server reads the file when it starts (SIGHUP only reads the TLS certificate again):", ".B uFTP \\-\\-check", "tells what it would find.",
+       "The server reads the file when it starts (SIGHUP reads the users again, and the TLS certificate):", ".B uFTP \\-\\-check", "tells what it would find.",
        "The default in parentheses is the one of an option that is not in the file."]
 for title, options in GROUPS:
     out.append(".SH " + title)
