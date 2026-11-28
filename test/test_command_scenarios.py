@@ -315,6 +315,23 @@ class GroupPermissionTests(ScenarioCase):
     extra_config = {"USER_NAME_OWNER_0": other_owner()[0] if other_owner() else "nobody",
                     "GROUP_NAME_OWNER_0": my_group_name() or "nogroup"}
 
+    def setUp(self):
+        super().setUp()
+        try:
+            os.chown(self.server.home, -1, os.getegid())
+            os.chmod(self.server.home, 0o770)
+        except OSError as e:
+            self.skipTest("cannot set the group of the home directory: %s" % e)
+
+    def make_file(self, name, mode, content=b"content"):
+        path = super().make_file(name, mode, content)
+        try:
+            os.chown(path, -1, os.getegid())
+        except OSError as e:
+            self.skipTest("cannot set the group of the test file: %s" % e)
+        os.chmod(path, mode)
+        return path
+
     def test_retr_of_a_file_the_group_can_not_read(self):
         self.make_file("private.txt", 0o600, b"secret")
         c = self.connect()
