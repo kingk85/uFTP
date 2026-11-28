@@ -30,7 +30,7 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_BIN = os.environ.get("UFTP_BIN", os.path.join(HERE, "..", "build", "uFTP"))
+DEFAULT_BIN = os.path.abspath(os.environ.get("UFTP_BIN", os.path.join(HERE, "..", "build", "uFTP")))
 HOST = "127.0.0.1"
 
 # Test accounts: (user, password). USER_0 is the one the tests log in with.

@@ -21,7 +21,7 @@ jobs:
   # The variants of the build. Every one must compile without warnings and pass the tests.
   build-and-test:
     name: ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -71,7 +71,7 @@ jobs:
   # The same tests on a build with the sanitizers: a memory error, a data race or an undefined behaviour is a failure.
   sanitizers:
     name: ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -111,7 +111,7 @@ jobs:
   # Random commands, many sessions at once, against a build with AddressSanitizer (one minute: the long runs are done before a release).
   fuzz:
     name: fuzz (one minute, AddressSanitizer)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
