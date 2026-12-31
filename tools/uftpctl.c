@@ -319,13 +319,20 @@ static int makeBackup(const char *path, const char *text, size_t size, const str
    holds the text of before. */
 static int saveFile(const char *path, const char *original, size_t originalSize, const char *text, size_t size, const struct stat *info)
 {
-    char backup[PATH_LENGTH + 16], temporary[PATH_LENGTH + 16];
+    char backup[PATH_LENGTH + 16], real[PATH_MAX], temporary[PATH_MAX + 16];
     int fd;
+
+    /* a link stays a link: the file it points to is the one that is replaced */
+    if (realpath(path, real) == NULL)
+    {
+        fprintf(stderr, "uftpctl: %s: %s\n", path, strerror(errno));
+        return 0;
+    }
 
     if (makeBackup(path, original, originalSize, info, backup, sizeof(backup)) == 0)
         return 0;
 
-    snprintf(temporary, sizeof(temporary), "%s.new", path);
+    snprintf(temporary, sizeof(temporary), "%s.new", real);
     (void)unlink(temporary);
     fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0 || writeAll(fd, text, size) != 0 || fchmod(fd, info->st_mode & 07777) != 0)
@@ -341,7 +348,7 @@ static int saveFile(const char *path, const char *original, size_t originalSize,
         /* not allowed (not root): the file keeps the user of the command */
     }
     close(fd);
-    if (rename(temporary, path) != 0)
+    if (rename(temporary, real) != 0)
     {
         fprintf(stderr, "uftpctl: can not replace %s: %s\n", path, strerror(errno));
         (void)unlink(temporary);
@@ -814,7 +821,7 @@ static int addUserCommand(const char *configuration, const char *forcedFile, int
 
 /* ---- passwd ---------------------------------------------------------------------------------------------------------------------- */
 
-/* The text of the file with the value of `variable` replaced: the rest, and a comment after the value, stay. */
+/* The text of the file with the value of `variable` replaced: the rest stays. */
 static char *replaceValue(const char *text, size_t size, const char *variable, const char *value, size_t *newSize)
 {
     const char *position = text;

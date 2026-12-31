@@ -64,6 +64,7 @@
     /* The permissions of what is made are 0666 and 0777 without the bits of the mask, whatever the umask of the process (which is of every thread).
        mask -1: as open() and mkdir() do. FILE_CreateWithMask: NULL if the file is there already, or the mask is not set. */
     FILE *FILE_CreateWithMask(const char *path, int mask, const char *mode);
+FILE *FILE_OpenToWrite(const char *path, const char *mode);
     int FILE_MakeDirectory(const char *path, int mask);
     void FILE_GetDirectoryInodeList(char * DirectoryInodeName, char *** InodeList, int * filesandfolders, int recursive, char* commandOps, int checkIfInodeExist, DYNMEM_MemoryTable_DataType ** memoryTable);
     int  FILE_GetDirectoryInodeCount(char * DirectoryInodeName);
@@ -73,7 +74,6 @@
     char * FILE_GetOwner(char *fileName, DYNMEM_MemoryTable_DataType ** memoryTable);
     char * FILE_GetGroupOwner(char *fileName, DYNMEM_MemoryTable_DataType ** memoryTable);
     time_t FILE_GetLastModifiedData(char *path);
-    time_t FILE_ConvertModifiedTime(time_t modified);
     void FILE_ClearOwnerCache(void);
     char * FILE_GetOwnerFromId(uid_t uid, DYNMEM_MemoryTable_DataType ** memoryTable);
     char * FILE_GetGroupOwnerFromId(gid_t gid, DYNMEM_MemoryTable_DataType ** memoryTable);

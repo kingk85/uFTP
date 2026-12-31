@@ -84,6 +84,9 @@ static void parseUsers(ftpParameters_DataType *ftpParameters, DYNV_VectorGeneric
 static long long parseSpeedLimit(const char *name, DYNV_VectorGenericDataType *parametersVector);
 static void mergeUsersFile(ftpParameters_DataType *ftpParameters, DYNV_VectorGenericDataType *parametersVector);
 static void checkConfigurationFile(const char *path, DYNV_VectorGenericDataType *parametersVector, int onlyUsers);
+static void makePathAbsolute(char *path, size_t size, const char *option);
+static void configurationWarning(const char *format, ...);
+static void optionSaysNothing(const char *name, const char *problem, int lineNumber);
 static void makePathsAbsolute(ftpParameters_DataType *ftpParameters);
 
 void destroyConfigurationVectorElement(DYNV_VectorGenericDataType *theVector)
@@ -132,6 +135,9 @@ void configurationRead(ftpParameters_DataType *ftpParameters, DYNMEM_MemoryTable
         snprintf(userConfigurationPath, sizeof(userConfigurationPath), "%s", path);
         if (getcwd(configurationStartDirectory, sizeof(configurationStartDirectory)) == NULL)
             configurationStartDirectory[0] = '\0';
+
+        if (configurationStartDirectory[0] != '\0')
+            makePathAbsolute(userConfigurationPath, sizeof(userConfigurationPath), "the configuration file");  /* DAEMON_MODE moves to / */
 
         checkConfigurationFile(path, &configParameters, 0);
         parseConfigurationFile(ftpParameters, &configParameters);
@@ -320,6 +326,18 @@ static int readConfigurationFile(char *path, DYNV_VectorGenericDataType *paramet
                 /* Unexpected end of line no parameter acquisition */
                 else if (theFileContent[i] == '\n')
                 {
+                    /* the first word of the line: name has the whole line, without its spaces */
+                    int lineStart = i, lineNumber = 1;
+                    char word[64] = "";
+
+                    while (lineStart > 0 && theFileContent[lineStart - 1] != '\n')
+                        lineStart--;
+                    for (int c = 0; c < i; c++)
+                        lineNumber += (theFileContent[c] == '\n');
+                    lineStart += (int)strspn(theFileContent + lineStart, " \t\r");
+                    snprintf(word, sizeof(word), "%.*s", (int)strcspn(theFileContent + lineStart, " \t\r\n"), theFileContent + lineStart);
+                    optionSaysNothing(word, "has no '='", lineNumber);
+
                     i++;
                     nameIndex = 0;
                     memset(name, 0, sizeof(name));
@@ -375,12 +393,7 @@ static int readConfigurationFile(char *path, DYNV_VectorGenericDataType *paramet
                     }
                     else if (valueIndex == 0) /* No void value allowed*/
                     {
-                        /* not as if it was not set: that would let everybody in */
-                        if (strncmp(name, "ALLOW_FROM_", strlen("ALLOW_FROM_")) == 0 || strncmp(name, "DENY_FROM_", strlen("DENY_FROM_")) == 0)
-                        {
-                            fprintf(stderr, "uFTP: %.60s is empty\n", name);
-                            configurationStop();
-                        }
+                        optionSaysNothing(name, "is empty", 0);
                         memset(name, 0, sizeof(name));
                         memset(value, 0, sizeof(value));
                         nameIndex = 0;
@@ -607,6 +620,32 @@ static int isKnownParameter(const char *name, int onlyUsers)
     }
 
     return strncmp(name, "SITE_COMMAND_", 13) == 0;      /* checked one by one where they are read */
+}
+
+/* An option that is there without a value, or without the '='. It was as if it was not set, without a word. For the ones that limit what a user can
+   do, who gets in, or the clear text, that is more than what was meant (PERMISSIONS_0 with no list = every permission): the server does not start. */
+static void optionSaysNothing(const char *name, const char *problem, int lineNumber)
+{
+    static const char *const ofAUserThatStop[] = {"ALLOW_FROM_", "DENY_FROM_", "PERMISSIONS_", "READ_ONLY_", "UMASK_"};
+    static const char *const thatStop[] = {"FORCE_TLS", "TLS_CIPHERS", "TLS_MIN_VERSION", "TLS_REQUIRE_SESSION_REUSE", "UMASK"};
+    int stop = 0;
+
+    for (size_t i = 0; i < sizeof(ofAUserThatStop) / sizeof(ofAUserThatStop[0]); i++)
+        stop |= (strncmp(name, ofAUserThatStop[i], strlen(ofAUserThatStop[i])) == 0);
+    for (size_t i = 0; i < sizeof(thatStop) / sizeof(thatStop[0]); i++)
+        stop |= (strcmp(name, thatStop[i]) == 0);
+
+    if (stop)
+    {
+        fprintf(stderr, "uFTP: %.60s %s\n", name, problem);
+        configurationStop();
+    }
+
+    /* a line that is not an option can be anything, a password too: only its number is said */
+    if (lineNumber > 0 && isKnownParameter(name, 0) == 0)
+        configurationWarning("line %d %s: it is ignored", lineNumber, problem);
+    else
+        configurationWarning("%.60s %s: it is ignored", name, problem);
 }
 
 /* 1 and the number of "PREFIX_<number>"; 0 if the name does not end with a number; -1 if the number does not fit an int; -2 if it has leading
@@ -1236,6 +1275,10 @@ static void mergeUsersFile(ftpParameters_DataType *ftpParameters, DYNV_VectorGen
 
     snprintf(ftpParameters->usersFilePath, sizeof(ftpParameters->usersFilePath), "%s", ((parameter_DataType *) parametersVector->Data[searchIndex])->value);
 
+    /* a reload: DAEMON_MODE has moved to / since the start */
+    if (configurationRecovering)
+        makePathAbsolute(ftpParameters->usersFilePath, sizeof(ftpParameters->usersFilePath), "USERS_FILE");
+
     if (FILE_IsFile(ftpParameters->usersFilePath, 1) != 1)
     {
         fprintf(stderr, "uFTP: USERS_FILE %s does not exist or is not a file\n", ftpParameters->usersFilePath);
@@ -1422,10 +1465,8 @@ void configurationFreeRetiredUsers(void)
 
 static int parseConfigurationFile(ftpParameters_DataType *ftpParameters, DYNV_VectorGenericDataType *parametersVector)
 {
-    int searchIndex, userIndex;
+    int searchIndex;
 
-    char    userX[PARAMETER_SIZE_LIMIT];
-    
     my_printf("\nReading configuration settings..");
     
     searchIndex = searchParameter("MAXIMUM_ALLOWED_FTP_CONNECTION", parametersVector);
@@ -1997,25 +2038,19 @@ static int parseConfigurationFile(ftpParameters_DataType *ftpParameters, DYNV_Ve
     parseUsers(ftpParameters, parametersVector);
     mergeUsersFile(ftpParameters, parametersVector);
 
-    // parse the blocked user list
-    userIndex = 0;
-    memset(userX, 0, PARAMETER_SIZE_LIMIT);
+    /* the blocked users: every BLOCK_USER_n, whatever its number (the list used to end at the first number that was missing, and the names after it
+       could log in) */
     DYNV_VectorString_Init(&ftpParameters->blockedUsersVector);
-    while(1)
+    for (int i = 0; i < parametersVector->Size; i++)
     {
-        int searchUserIndex;
-        snprintf(userX, PARAMETER_SIZE_LIMIT, "BLOCK_USER_%d", userIndex);
-        userIndex++;
+        const parameter_DataType *parameter = (const parameter_DataType *) parametersVector->Data[i];
+        const char *digits = parameter->name + strlen("BLOCK_USER_");
 
-        searchUserIndex = searchParameter(userX, parametersVector);
+        if (strncmp(parameter->name, "BLOCK_USER_", strlen("BLOCK_USER_")) != 0 || digits[0] == '\0' || strspn(digits, "0123456789") != strlen(digits) ||
+            searchParameter(parameter->name, parametersVector) != i)
+            continue;
 
-        if (searchUserIndex == -1)
-        {
-            break;
-        }
-
-        my_printf("\nAdd blocked user = %s", ((parameter_DataType *) parametersVector->Data[searchUserIndex])->value);
-        ftpParameters->blockedUsersVector.PushBack(&ftpParameters->blockedUsersVector, ((parameter_DataType *) parametersVector->Data[searchUserIndex])->value, strnlen(((parameter_DataType *) parametersVector->Data[searchUserIndex])->value, PARAMETER_SIZE_LIMIT));
+        ftpParameters->blockedUsersVector.PushBack(&ftpParameters->blockedUsersVector, parameter->value, (int)strlen(parameter->value));
     }
 
     for (int i = 0; i < ftpParameters->blockedUsersVector.Size; i++) 
@@ -2110,7 +2145,7 @@ static int splitWriteAll(int fd, const char *data, size_t length)
 int splitUsersCommand(int argc, char **argv)
 {
     const char *configPath = NULL, *usersArgument = NULL;
-    char usersPath[PATH_MAX], absoluteUsersPath[PATH_MAX], backupPath[PATH_MAX + 8], newPath[PATH_MAX + 8];
+    char usersPath[PATH_MAX], absoluteUsersPath[PATH_MAX], backupPath[PATH_MAX + 8], realConfigPath[PATH_MAX], newPath[PATH_MAX + 8];
     int apply = 0, users = 0, movedLines = 0;
     struct stat info;
     FILE *file;
@@ -2206,7 +2241,15 @@ int splitUsersCommand(int argc, char **argv)
     }
 
     snprintf(backupPath, sizeof(backupPath), "%s.bak", configPath);
-    snprintf(newPath, sizeof(newPath), "%s.new", configPath);
+
+    /* a link stays a link: the file it points to is the one that is replaced */
+    if (realpath(configPath, realConfigPath) == NULL)
+    {
+        fprintf(stderr, "uFTP: can not find the configuration file %s: %s\n", configPath, strerror(errno));
+        free(content); free(usersText); free(newMain);
+        return 1;
+    }
+    snprintf(newPath, sizeof(newPath), "%s.new", realConfigPath);
 
     /* the users, and the configuration file without them */
     usersLength += (size_t)snprintf(usersText + usersLength, 2 * PATH_MAX + 1024, "# Users of uFTP, moved from %s. USERS_FILE = %s in the configuration file reads them.\n"
@@ -2321,7 +2364,7 @@ int splitUsersCommand(int argc, char **argv)
     /* what is left of an interrupted run goes; a link is removed, not followed */
     (void)unlink(newPath);
     fd = open(newPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (fd < 0 || splitWriteAll(fd, newMain, newLength) != 0 || fchmod(fd, info.st_mode & 07777) != 0 || rename(newPath, configPath) != 0)
+    if (fd < 0 || splitWriteAll(fd, newMain, newLength) != 0 || fchmod(fd, info.st_mode & 07777) != 0 || rename(newPath, realConfigPath) != 0)
     {
         fprintf(stderr, "uFTP: can not write the new %s: %s. It was not changed (the copy is %s, the users file %s).\n", configPath, strerror(errno), backupPath, usersPath);
         if (fd >= 0)

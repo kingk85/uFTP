@@ -56,6 +56,7 @@
 #include "library/auth.h"
 #include "library/addressKey.h"
 #include "library/addressTable.h"
+#include "library/daemon.h"
 #include "library/serverHelpers.h"
 #include "library/checksum.h"
 #include "dataChannel/dataChannel.h"
@@ -63,6 +64,8 @@
 
 #include "debugHelper.h"
 #include "library/log.h"
+
+static char *skipOtherOptions(ftpDataType *data, int socketId, char *name, dynamicStringDataType *options);
 
 #define EPRT_PARSE_OK                  0
 #define EPRT_PARSE_SYNTAX_ERROR       -1
@@ -163,6 +166,7 @@ static int replyParentDirectoryMissing(ftpDataType *data, int socketId, const ch
 static int giveCommandToDataWorker(ftpDataType *data, int socketId);
 static int parseListingCommand(ftpDataType *data, int socketId, char *theCommandName);
 static int startDataChannel(ftpDataType *data, int socketId, char *label);
+static int startActiveDataChannel(ftpDataType *data, int socketId, char *label);
 
 /* Access record of a change to the file system: path(s) as seen on the server and, if
    the system call failed (result -1), its error. Called right after the call, before
@@ -228,7 +232,7 @@ int parseCommandUser(ftpDataType * data, int socketId)
             if (data->clients[socketId].login.userLoggedIn == 1)
             {
                 LOG_ACCESS(data, socketId, "logout (new USER command)");
-                data->clients[socketId].loginTimerStart = (int)time(NULL);
+                data->clients[socketId].loginTimerStart = monotonicSeconds();
             }
 
             data->clients[socketId].login.userLoggedIn = 0;
@@ -531,7 +535,7 @@ int parseCommandPass(ftpDataType *data, int socketId)
     /* an IPv6 address is counted as its network (the first 64 bits), see addressKey.h */
     addressKey(data->clients[socketId].clientIpAddress, address, sizeof(address));
 
-    if (addressIsBlocked(address, data->ftpParameters.maximumUserAndPassowrdLoginTries, WRONG_PASSWORD_ALLOWED_RETRY_TIME, time(NULL)) == 1)
+    if (addressIsBlocked(address, data->ftpParameters.maximumUserAndPassowrdLoginTries, WRONG_PASSWORD_ALLOWED_RETRY_TIME, monotonicSeconds()) == 1)
     {
         markClientForClosing(data, socketId, "too many failed logins from the address");
         returnCode = socketPrintf(data, socketId, "s", "530 Too many login failure detected, your ip will be blacklisted for 5 minutes\r\n");
@@ -745,7 +749,7 @@ int parseCommandPass(ftpDataType *data, int socketId)
         {
             // Record the login fail!
             healthCount(HEALTH_LOGIN_FAILED);
-            addressLoginFailed(address, data->ftpParameters.maximumUserAndPassowrdLoginTries, WRONG_PASSWORD_ALLOWED_RETRY_TIME, time(NULL));
+            addressLoginFailed(address, data->ftpParameters.maximumUserAndPassowrdLoginTries, WRONG_PASSWORD_ALLOWED_RETRY_TIME, monotonicSeconds());
             LOG_CLIENT(data, socketId, LOG_SECURITY_PREFIX, "login failed for user %s", data->clients[socketId].login.name.text);
             returnCode = socketPrintf(data, socketId, "s", "530 Invalid username or password\r\n");
             if (returnCode <= 0) 
@@ -794,7 +798,7 @@ int parseCommandPass(ftpDataType *data, int socketId)
 
         // Record the login fail!
         healthCount(HEALTH_LOGIN_FAILED);
-        addressLoginFailed(address, data->ftpParameters.maximumUserAndPassowrdLoginTries, WRONG_PASSWORD_ALLOWED_RETRY_TIME, time(NULL));
+        addressLoginFailed(address, data->ftpParameters.maximumUserAndPassowrdLoginTries, WRONG_PASSWORD_ALLOWED_RETRY_TIME, monotonicSeconds());
 
         LOG_CLIENT(data, socketId, LOG_SECURITY_PREFIX, "login failed for user %s (empty password)", data->clients[socketId].login.name.text);
         return ftpReplyOrError(data, socketId, "s", "530 Invalid username or password\r\n");
@@ -855,7 +859,8 @@ int parseCommandAuth(ftpDataType *data, int socketId)
         return FTP_COMMAND_PROCESSED_WRITE_ERROR;
     }
 
-    data->clients[socketId].tlsNegotiatingTimeStart = (int)time(NULL);
+    data->clients[socketId].tlsNegotiatingTimeStart = monotonicSeconds();
+    ERR_clear_error();
     int returnCodeTls = SSL_accept(data->clients[socketId].ssl);
 
     if (returnCodeTls <= 0)
@@ -1129,6 +1134,7 @@ int parseCommandCcc(ftpDataType *data, int socketId)
     /* a data worker can be writing its 226 on the control connection at this very moment: two calls on
        the same SSL object, and the choice between SSL_write and write, must not overlap */
     pthread_mutex_lock(&data->clients[socketId].writeMutex);
+    ERR_clear_error();
     SSL_shutdown(data->clients[socketId].ssl);  // Clean shutdown
     data->clients[socketId].tlsIsEnabled = 0;   // Mark as plaintext
     pthread_mutex_unlock(&data->clients[socketId].writeMutex);
@@ -1412,7 +1418,7 @@ int parseCommandPort(ftpDataType *data, int socketId)
 
     my_printf("\n Port command received port: %d", data->clients[socketId].workerData.connectionPort);
 
-    return startDataChannel(data, socketId, "worker-args-3");
+    return startActiveDataChannel(data, socketId, "worker-args-3");
 }
 
 int parseCommandAbor(ftpDataType *data, int socketId)
@@ -1432,6 +1438,13 @@ int parseCommandAbor(ftpDataType *data, int socketId)
         if (stopped != 0)
         {
             return (stopped == WORKER_STILL_RUNNING) ? FTP_COMMAND_DEFERRED : FTP_COMMAND_PROCESSED_WRITE_ERROR;
+        }
+
+        /* RFC 959: 426 is the reply of the transfer that was stopped. A PASV or a PORT that waited for its command, or a transfer that has
+           just sent its own reply, have none (the worker has ended: what it wrote is visible here). */
+        if (data->clients[socketId].transferReplyPending == 0)
+        {
+            return ftpReplyOrError(data, socketId, "s", "226 Data connection closed, no transfer in progress\r\n");
         }
 
         data->clients[socketId].transferReplyPending = 0;     /* the final reply is the one below */
@@ -1476,7 +1489,9 @@ int parseCommandStat(ftpDataType *data, int socketId)
     dynamicStringDataType statPath;
     ftpCommandDataType statCommand;
 
-    theNameToList = getFtpCommandArg("STAT", data->clients[socketId].theCommandReceived, 1);
+    char *afterTheFirstOptions = getFtpCommandArg("STAT", data->clients[socketId].theCommandReceived, 1);
+
+    theNameToList = skipOtherOptions(data, socketId, afterTheFirstOptions, NULL);
 
     if (strnlen(theNameToList, 1) == 0)
     {
@@ -1505,6 +1520,7 @@ int parseCommandStat(ftpDataType *data, int socketId)
     cleanDynamicStringDataType(&statCommand.commandOps, 1, &data->clients[socketId].memoryTable);
 
     getFtpCommandArgWithOptions("STAT", data->clients[socketId].theCommandReceived, &statCommand, &data->clients[socketId].memoryTable);
+    (void)skipOtherOptions(data, socketId, afterTheFirstOptions, &statCommand.commandOps);
 
     if (getSafePath(&statPath, theNameToList, &data->clients[socketId].login, &data->clients[socketId].memoryTable) != 1 ||
         (FILE_IsDirectory(statPath.text, 0) == 0 && FILE_IsFile(statPath.text, 0) == 0))
@@ -1525,7 +1541,7 @@ int parseCommandStat(ftpDataType *data, int socketId)
         pthread_mutex_lock(&data->clients[socketId].writeMutex);
 
         if (socketPrintf(data, socketId, "s", "213-Status follow:\r\n") <= 0 ||
-            writeListDataInfoToSocket(data, socketId, statPath.text, statCommand.commandOps.text, &theFiles, COMMAND_TYPE_STAT, &data->clients[socketId].memoryTable) <= 0 ||
+            writeListDataInfoToSocket(data, socketId, statPath.text, NULL, statCommand.commandOps.text, &theFiles, COMMAND_TYPE_STAT, &data->clients[socketId].memoryTable) <= 0 ||
             socketPrintf(data, socketId, "sds", "213 End of status ", theFiles, " matches total\r\n") <= 0)
         {
             functionReturnCode = FTP_COMMAND_PROCESSED_WRITE_ERROR;
@@ -1626,6 +1642,22 @@ static void takeRestartOffset(ftpDataType *data, int socketId)
     data->clients[socketId].workerData.retrRestartAtByte = 0;
 }
 
+/* RFC 3659 5.3: a transfer that starts over the end of the file is an error, 554 (RFC 1123 4.1.2.9). RETR was answered 226 with nothing
+   sent, and an upload left a hole of zeros in the file (also 226). Returns 1 and sets *functionReturnCode if it was refused, 0 otherwise. */
+static int replyIfRestartIsOverTheEnd(ftpDataType *data, int socketId, const char *path, int *functionReturnCode)
+{
+    long long int restartAt = data->clients[socketId].workerData.transferRestartAtByte;
+    struct stat info;
+
+    if (restartAt <= 0 || stat(path, &info) != 0 || !S_ISREG(info.st_mode) || restartAt <= (long long int)info.st_size)
+    {
+        return 0;
+    }
+
+    *functionReturnCode = ftpReplyOrError(data, socketId, "s", "554 The restart point is over the end of the file\r\n");
+    return 1;
+}
+
 int parseCommandRetr(ftpDataType *data, int socketId)
 {
     int isSafePath = 0;
@@ -1657,6 +1689,11 @@ int parseCommandRetr(ftpDataType *data, int socketId)
             return ftpReplyOrError(data, socketId, "s", "550 no reading permission on the file\r\n");
         }
 
+        if (replyIfRestartIsOverTheEnd(data, socketId, data->clients[socketId].fileToRetr.text, &returnCode) == 1)
+        {
+            return returnCode;
+        }
+
         return giveCommandToDataWorker(data, socketId);
     }
     else
@@ -1667,6 +1704,23 @@ int parseCommandRetr(ftpDataType *data, int socketId)
     }
 
     return FTP_COMMAND_PROCESSED;
+}
+
+/* STOR and APPE into something that is there and is not a file: a FIFO, a socket, a device. (A directory is refused by the open.) */
+static int replyIfNotAFile(ftpDataType *data, int socketId, const char *command, int *functionReturnCode)
+{
+    dynamicStringDataType *path = &data->clients[socketId].fileToStor;
+    struct stat info;
+
+    if (stat(path->text, &info) != 0 || S_ISREG(info.st_mode) || S_ISDIR(info.st_mode))
+    {
+        return 0;
+    }
+
+    LOG_ACCESS(data, socketId, "%s %s refused: not a regular file", command, path->text);
+    cleanDynamicStringDataType(path, 0, &data->clients[socketId].memoryTable);
+    *functionReturnCode = ftpReplyOrError(data, socketId, "s", "553 Not a regular file\r\n");
+    return 1;
 }
 
 int parseCommandStor(ftpDataType *data, int socketId)
@@ -1728,7 +1782,9 @@ int parseCommandStor(ftpDataType *data, int socketId)
             return FTP_COMMAND_PROCESSED;
         }
 
-        if (replyIfDiskIsFull(data, socketId, "STOR", &returnCode) == 1)
+        if (replyIfNotAFile(data, socketId, "STOR", &returnCode) == 1 ||
+            replyIfRestartIsOverTheEnd(data, socketId, data->clients[socketId].fileToStor.text, &returnCode) == 1 ||
+            replyIfDiskIsFull(data, socketId, "STOR", &returnCode) == 1)
         {
             return returnCode;
         }
@@ -1811,7 +1867,9 @@ int parseCommandAppe(ftpDataType *data, int socketId)
             return ftpReplyOrError(data, socketId, "s", "550 No permissions to write the file\r\n");
         }
 
-        if (replyIfDiskIsFull(data, socketId, "APPE", &returnCode) == 1)
+        if (replyIfNotAFile(data, socketId, "APPE", &returnCode) == 1 ||
+            replyIfRestartIsOverTheEnd(data, socketId, data->clients[socketId].fileToStor.text, &returnCode) == 1 ||
+            replyIfDiskIsFull(data, socketId, "APPE", &returnCode) == 1)
         {
             return returnCode;
         }
@@ -2081,7 +2139,7 @@ int parseCommandMkd(ftpDataType *data, int socketId)
     }
     else
     {
-        LOGF("MKD wrong path: %s", LOG_DEBUG_PREFIX, theDirectoryFilename);
+        LOGF("%sMKD wrong path: %s", LOG_DEBUG_PREFIX, theDirectoryFilename);
 
         cleanDynamicStringDataType(&mkdFileName, 0, &data->clients[socketId].memoryTable);
         functionReturnCode = replyMissingOrWrongPath(data, socketId, theDirectoryFilename);
@@ -2334,10 +2392,9 @@ int parseCommandMdtm(ftpDataType *data, int socketId)
         {
             time_t theTime = FILE_GetLastModifiedData(mdtmFileName.text);
 
-            /* RFC 3659 section 2.3: time values are always UTC. FILE_GetLastModifiedData
-               already shifts the time so that localtime_r yields the UTC fields. */
+            /* RFC 3659 section 2.3: time values are always UTC */
             struct tm newtime;
-            localtime_r(&theTime, &newtime);
+            gmtime_r(&theTime, &newtime);
 
             strftime(theResponse, LIST_DATA_TYPE_MODIFIED_DATA_STR_SIZE, "213 %Y%m%d%H%M%S\r\n", &newtime);
             returnCode = socketPrintf(data, socketId, "s", theResponse);
@@ -2588,7 +2645,11 @@ int parseCommandMfmt(ftpDataType *data, int socketId)
             for (int k = 0; k < width[i]; k++)
                 v[i] = v[i] * 10 + (stamp[at++] - '0');
         }
-        if (v[0] < 1970 || v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > 31 || v[3] > 23 || v[4] > 59 || v[5] > 60)
+        static const int daysOf[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        int isLeap = (v[0] % 4 == 0 && (v[0] % 100 != 0 || v[0] % 400 == 0));
+
+        if (v[0] < 1970 || v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > daysOf[v[1] - 1] + (v[1] == 2 && isLeap) ||
+            v[3] > 23 || v[4] > 59 || v[5] > 60)
             return ftpReplyOrError(data, socketId, "s", "501 The time is not valid (YYYYMMDDHHMMSS, UTC)\r\n");
         parsed.tm_year = v[0] - 1900; parsed.tm_mon = v[1] - 1; parsed.tm_mday = v[2];
         parsed.tm_hour = v[3]; parsed.tm_min = v[4]; parsed.tm_sec = v[5];
@@ -2647,16 +2708,47 @@ int invalidCommandResponse(ftpDataType *data, int socketId)
 
 int parseCommandQuit(ftpDataType *data, int socketId)
 {
-    int returnCode;
-    returnCode = socketPrintf(data, socketId, "s", "221 Logout.\r\n");
-
-    if (returnCode <= 0) 
+    /* RFC 959 4.1.1: "If file transfer is in progress, the connection will remain open for result response and the server will then
+       close it". The transfer used to be cut; now the control loop calls answerQuit() when it has ended. */
+    data->clients[socketId].quitRequestedAt = monotonicSeconds();
+    if (transferIsInProgress(data, socketId) == 1)
     {
-        return FTP_COMMAND_PROCESSED_WRITE_ERROR;
+        data->clients[socketId].quitRequested = 1;
+        return FTP_COMMAND_PROCESSED;
     }
 
+    return answerQuit(data, socketId);
+}
+
+/* 1 if the data worker is running a transfer command: its final reply has not been written yet */
+int transferIsInProgress(ftpDataType *data, int socketId)
+{
+    clientDataType *client = &data->clients[socketId];
+
+    if (client->workerData.threadHasBeenCreated == 0 ||
+        __atomic_load_n(&client->workerData.threadHasFinished, __ATOMIC_ACQUIRE) == 1 ||
+        dataWorkerHasCommand(data, socketId) == 0)
+    {
+        return 0;
+    }
+
+    /* passive mode, and the client has not opened the data connection: it had the time to do it */
+    if (__atomic_load_n(&client->dataConnectionOpened, __ATOMIC_ACQUIRE) == 0 &&
+        monotonicSeconds() - client->quitRequestedAt > QUIT_DATA_CONNECTION_WAIT)
+    {
+        return 0;
+    }
+
+    return 1;
+}
+
+int answerQuit(ftpDataType *data, int socketId)
+{
+    int returnCode = socketPrintf(data, socketId, "s", "221 Logout.\r\n");
+
+    data->clients[socketId].quitRequested = 0;
     markClientForClosing(data, socketId, "QUIT");
-    return FTP_COMMAND_PROCESSED;
+    return (returnCode <= 0) ? FTP_COMMAND_PROCESSED_WRITE_ERROR : FTP_COMMAND_PROCESSED;
 }
 
 int parseCommandRmd(ftpDataType *data, int socketId)
@@ -2885,6 +2977,19 @@ int parseCommandRnto(ftpDataType *data, int socketId)
         data->clients[socketId].renameFromFileWd.textLen == data->clients[socketId].login.ftpPath.textLen &&
         strcmp(data->clients[socketId].renameFromFileWd.text, data->clients[socketId].login.ftpPath.text) == 0)
     {
+        /* PERMISSIONS_n: rename() replaces what is there, as STOR does. Not when both names are the same file: nothing is lost then. */
+        struct stat source, destination;
+        if (lstat(data->clients[socketId].renameToFile.text, &destination) == 0 &&
+            (lstat(data->clients[socketId].renameFromFile.text, &source) != 0 ||
+             source.st_dev != destination.st_dev || source.st_ino != destination.st_ino) &&
+            replyIfNotPermitted(data, socketId, USER_PERMISSION_OVERWRITE, "RNTO", "overwrite files", &returnCode) == 1)
+        {
+            cleanDynamicStringDataType(&data->clients[socketId].renameFromFile, 0, &data->clients[socketId].memoryTable);
+            cleanDynamicStringDataType(&data->clients[socketId].renameFromFileWd, 0, &data->clients[socketId].memoryTable);
+            cleanDynamicStringDataType(&data->clients[socketId].renameToFile, 0, &data->clients[socketId].memoryTable);
+            return returnCode;
+        }
+
         if(FILE_IsFile(data->clients[socketId].renameToFile.text, 0) == 1)
         {
             if ((checkUserFilePermissions(data->clients[socketId].renameToFile.text, data->clients[socketId].login.ownerShip.uid, data->clients[socketId].login.ownerShip.gid) & FILE_PERMISSION_W) != FILE_PERMISSION_W)
@@ -3016,7 +3121,7 @@ int parseCommandCdup(ftpDataType *data, int socketId)
 
 int parseCommandAcct(ftpDataType *data, int socketId)
 {
-    return ftpReplyOrError(data, socketId, "s", "502 ACCT not implemented.\r\n");
+    return ftpReplyOrError(data, socketId, "s", "202 ACCT is not needed on this server.\r\n");
 }
 
 /* The file of a download is kept in the data of the worker: if the worker is cancelled (write() is a
@@ -3186,7 +3291,7 @@ static long long int sendRetrFileWithSendfile(ftpDataType *data, int theSocketId
         {
             sent += result;
             data->clients[theSocketId].workerData.transferBytes = sent;
-            data->clients[theSocketId].lastActivityTimeStamp = (int)time(NULL);
+            data->clients[theSocketId].lastActivityTimeStamp = monotonicSeconds();
             continue;
         }
 
@@ -3329,7 +3434,7 @@ void throttleWait(ftpDataType *data, int socketId, int direction, long long limi
         pause.tv_sec = (time_t)(wait / 1000000000LL);
         pause.tv_nsec = (long)(wait % 1000000000LL);
         nanosleep(&pause, NULL);
-        data->clients[socketId].lastActivityTimeStamp = (int)time(NULL);
+        data->clients[socketId].lastActivityTimeStamp = monotonicSeconds();
     }
 }
 
@@ -3489,7 +3594,7 @@ long long int writeRetrFile(ftpDataType *data, int theSocketId, long long int st
         {
             toReturn += writtenSize;
             data->clients[theSocketId].workerData.transferBytes = toReturn;
-            data->clients[theSocketId].lastActivityTimeStamp = (int)time(NULL);
+            data->clients[theSocketId].lastActivityTimeStamp = monotonicSeconds();
         }
     }
 
@@ -3569,6 +3674,41 @@ char *getFtpCommandArg(char *theCommand, char *theCommandString, int skipArgs)
     return toReturn;
 }
 
+/* "-a -l dir": name is what comes after the first group of options (getFtpCommandArg). Here the other groups are passed, and added to options if
+   it is not NULL. A name that starts with "-" and is there is a name. */
+static char *skipOtherOptions(ftpDataType *data, int socketId, char *name, dynamicStringDataType *options)
+{
+    DYNMEM_MemoryTable_DataType **memoryTable = &data->clients[socketId].memoryTable;
+
+    while (name[0] == '-')
+    {
+        dynamicStringDataType path;
+        size_t length = strcspn(name, " \r\n");
+        int isThere;
+
+        cleanDynamicStringDataType(&path, 1, memoryTable);
+        isThere = getSafePath(&path, name, &data->clients[socketId].login, memoryTable) == 1 &&
+                  (FILE_IsDirectory(path.text, 0) == 1 || FILE_IsFile(path.text, 0) == 1);
+        cleanDynamicStringDataType(&path, 0, memoryTable);
+
+        if (isThere)
+            break;
+
+        if (options != NULL && length > 1 && name[1] != '-')
+        {
+            if (options->textLen > 0)
+                appendToDynamicStringDataType(options, name + 1, (int)length - 1, memoryTable);
+            else
+                setDynamicStringDataType(options, name + 1, (int)length - 1, memoryTable);
+        }
+
+        name += length;
+        name += strspn(name, " ");
+    }
+
+    return name;
+}
+
 int getFtpCommandArgWithOptions(char *theCommand, char *theCommandString, ftpCommandDataType *ftpCommand, DYNMEM_MemoryTable_DataType **memoryTable)
 {
 #define CASE_ARG_MAIN 0
@@ -3640,7 +3780,8 @@ int getFtpCommandArgWithOptions(char *theCommand, char *theCommandString, ftpCom
     if (argMainIndex > 0)
         setDynamicStringDataType(&ftpCommand->commandArgs, argMain, argMainIndex, memoryTable);
 
-    if (argSecondaryIndex > 0)
+    /* "--name" is accepted and ignored: its letters are not options */
+    if (argSecondaryIndex > 0 && argSecondary[0] != '-')
         setDynamicStringDataType(&ftpCommand->commandOps, argSecondary, argSecondaryIndex, memoryTable);
 
     return 1;
@@ -3783,7 +3924,7 @@ int parseCommandEprt(ftpDataType *data, int socketId)
     data->clients[socketId].workerData.extendedPassiveModeOn = 0;
     data->clients[socketId].workerData.activeModeOn = 1;
 
-    return startDataChannel(data, socketId, "worker-args-4");
+    return startActiveDataChannel(data, socketId, "worker-args-4");
 }
 
 
@@ -3992,7 +4133,7 @@ static int resetSessionForAuth(ftpDataType *data, int socketId)
     if (data->clients[socketId].login.userLoggedIn == 1)
     {
         LOG_ACCESS(data, socketId, "logout (AUTH TLS)");
-        data->clients[socketId].loginTimerStart = (int)time(NULL);
+        data->clients[socketId].loginTimerStart = monotonicSeconds();
     }
 
     /* After CCC the TLS object of the connection has been shut down and can not do a
@@ -4146,7 +4287,8 @@ static int giveCommandToDataWorker(ftpDataType *data, int socketId)
        226, before this thread had written the 150. The client read the 226 as the answer of the
        command and every reply after it was one step late. The writing is of a few bytes on a
        non-blocking socket, and the worker never takes this mutex while it holds the write one. */
-    int replyCode = ftpReplyOrError(data, socketId, "s", "150 Accepted data connection\r\n");
+    int replyCode = ftpReplyOrError(data, socketId, "s", data->clients[socketId].workerData.activeModeOn == 1 ?
+                                    "150 Opening data connection\r\n" : "150 Accepted data connection\r\n");
 
     pthread_cond_signal(&data->clients[socketId].conditionVariable);
     pthread_mutex_unlock(&data->clients[socketId].conditionMutex);
@@ -4158,7 +4300,8 @@ static int giveCommandToDataWorker(ftpDataType *data, int socketId)
    checked here, the listing is written by the data worker.
 
      -A  all files except "." and ".."
-     -a  all files including those whose names start with "." */
+     -a  all files including those whose names start with "."
+   The letter can be anywhere in the options ("-la"); the other options are ignored. */
 static int parseListingCommand(ftpDataType *data, int socketId, char *theCommandName)
 {
     int returnCode = 0;
@@ -4178,6 +4321,7 @@ static int parseListingCommand(ftpDataType *data, int socketId, char *theCommand
     if (!isMlsd)
     {
         getFtpCommandArgWithOptions(theCommandName, data->clients[socketId].theCommandReceived, &data->clients[socketId].ftpCommand, memoryTable);
+        theNameToList = skipOtherOptions(data, socketId, theNameToList, &data->clients[socketId].ftpCommand.commandOps);
     }
 
     cleanDynamicStringDataType(listPath, 0, memoryTable);
@@ -4220,7 +4364,7 @@ static int parseListingCommand(ftpDataType *data, int socketId, char *theCommand
     return giveCommandToDataWorker(data, socketId);
 }
 
-/* Start the data worker of PASV, EPSV, PORT and EPRT, which sends the reply. */
+/* Start the data worker of PASV and EPSV, which sends the reply (see startActiveDataChannel for PORT and EPRT). */
 static int startDataChannel(ftpDataType *data, int socketId, char *label)
 {
     int returnCode = startDataWorker(data, socketId, label);
@@ -4235,4 +4379,24 @@ static int startDataChannel(ftpDataType *data, int socketId, char *label)
     }
 
     return (returnCode == 1) ? FTP_COMMAND_PROCESSED : FTP_COMMAND_PROCESSED_WRITE_ERROR;
+}
+
+/* PORT and EPRT: the address is in the data of the worker, which connects to it when it is given a transfer command. Nothing can fail
+   before that, so the reply is sent here, by the control thread: the one of a transfer command that comes in the same packet follows it
+   (it used to come before, 425, while the worker was still connecting). */
+static int startActiveDataChannel(ftpDataType *data, int socketId, char *label)
+{
+    int returnCode = startDataChannel(data, socketId, label);
+
+    if (returnCode != FTP_COMMAND_PROCESSED || data->clients[socketId].workerData.threadHasBeenCreated == 0)
+    {
+        return returnCode;                          /* no worker: the client has already been answered */
+    }
+
+    pthread_mutex_lock(&data->clients[socketId].conditionMutex);
+    data->clients[socketId].workerData.socketIsReadyForConnection = 1;
+    pthread_mutex_unlock(&data->clients[socketId].conditionMutex);
+
+    data->clients[socketId].dataReplyPending = 0;
+    return ftpReplyOrError(data, socketId, "s", "200 Address accepted\r\n");
 }

@@ -647,6 +647,7 @@ class DataSocketLeakTests(unittest.TestCase):
         def one_round(c):
             listener, port = listening_socket()
             c.send("PORT 127,0,0,1,%d,%d" % (port // 256, port % 256))
+            c.send("LIST")
             c.send("PASV")                  # stops the worker that is connecting to the listener
             self.until_227(c)
             listener.close()
@@ -1374,7 +1375,8 @@ class AccessLogTests(unittest.TestCase):
         c = self.connect(server)
         listener, port = listening_socket()
         listener.close()                             # nobody listens there any more
-        c.send("PORT " + port_argument(HOST, port))
+        self.assertEqual(c.cmd("PORT " + port_argument(HOST, port))[0], 200)
+        self.assertEqual(c.cmd("LIST")[0], 150)
         line = self.log_lines(server, "active data connection to")
         self.assertTrue(line and f"to 127.0.0.1 port {port} failed: Connection refused" in line[0], server.log_folder_text())
         self.assertIn("[DEBUG]", line[0])             # the client's doing, not a server error
@@ -1978,7 +1980,7 @@ class UFTPResilienceTests(unittest.TestCase):
             closed_port_listener.bind((HOST, 0))
             port = closed_port_listener.getsockname()[1]
             closed_port_listener.close()                     # nothing listens there now
-            sock.sendall(b"PORT 127,0,0,1,%d,%d\r\n" % (port // 256, port % 256))
+            sock.sendall(b"PORT 127,0,0,1,%d,%d\r\nLIST\r\n" % (port // 256, port % 256))
             wait_closed_by_server(sock, time.monotonic() + 2)
         finally:
             sock.close()

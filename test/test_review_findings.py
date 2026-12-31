@@ -20,6 +20,21 @@ Covered findings (deterministic, no root needed):
   * a malformed TLS record is accepted with 226 (fixed; a plain EOF without close_notify
     is accepted on purpose: it is not the finding).
 
+Found in the review of 4.4.1 (fixed):
+  * commands sent in clear text after AUTH TLS, before the handshake, are run and
+    their login is still there in the TLS session;
+  * RNTO replaces a file of a user that has no permission to overwrite;
+  * QUIT during a transfer stops it (RFC 959 4.1.1: the transfer ends first);
+  * MDTM is one hour ahead for the dates in summer time (RFC 3659 3.1: UTC);
+  * a name with a backslash is listed without what comes before it;
+  * SITE STATUS forgets the last job instead of the oldest one, after 64 jobs;
+  * SIGHUP does not read the users again with DAEMON_MODE and ./uftpd.cfg;
+  * APPE ignores REST (RFC 3659 5.3), RETR after a REST over the end of the file
+    answers 226 and STOR leaves a hole of zeros (RFC 3659 5.3);
+  * NLST of a directory gives names that RETR can not use (RFC 1123 4.1.2.7);
+  * MFMT accepts a date that does not exist;
+  * the log of a refused MKD has no path.
+
 Deliberate/documented behaviours are not tested as bugs here: SIZE/MDTM follow the
 account permission (not a per-file check), SITE CHMOD uses the write permission (the
 documented model), SITE RUN output is 0644 on purpose, and a plain
@@ -34,12 +49,16 @@ Normally run through test/run_tests.sh. Standalone:
 Environment overrides: UFTP_BIN, UFTP_FINDINGS_PORT (default 2240).
 """
 
+import calendar
+import ftplib
+import glob
 import grp
 import hashlib
 import os
 import pwd
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -94,11 +113,12 @@ class FindingCase(unittest.TestCase):
     server_port = PORT
     users = None
     extra_config = {}
+    extra_env = {}
 
     @classmethod
     def setUpClass(cls):
-        cls.server = UFTPTestServer(port=cls.server_port, idle_timeout=60,
-                                    users=cls.users, extra_config=cls.extra_config)
+        cls.server = UFTPTestServer(port=cls.server_port, idle_timeout=60, users=cls.users,
+                                    extra_config=cls.extra_config, extra_env=cls.extra_env)
         try:
             cls.server.start()
         except FileNotFoundError as e:
@@ -438,6 +458,526 @@ class ChecksumCacheFindingTests(FindingCase):
         code, text = c.cmd("HASH data.bin")
         self.assertEqual(code, 213, text)
         self.assertIn(hashlib.sha256(b"BBBBB").hexdigest(), text)
+
+
+# ---------------------------------------------------------------------------
+# Review of 4.4.1
+# ---------------------------------------------------------------------------
+class ClearTextBeforeTlsFindingTests(FindingCase):
+    server_port = PORT + 9
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        c = FtpControl(cls.server_port, login=False)
+        code = c.cmd("AUTH TLS")[0]
+        c.close()
+        if code != 234:
+            cls.server.stop()
+            raise unittest.SkipTest("uFTP was built without OpenSSL support")
+
+    def session_after(self, injected):
+        """AUTH TLS and `injected` in one packet, as somebody on the network can do: (clear text replies, reply to PWD
+        in the TLS session, or None if the server closed it)."""
+        c = FtpControl(self.server_port, login=False, timeout=5)
+        self.addCleanup(c.close)
+        c.sock.sendall(b"AUTH TLS\r\n" + injected)
+        time.sleep(0.5)
+        clear = c.sock.recv(4096)
+        try:
+            with tls_client_context().wrap_socket(c.sock, server_hostname=HOST) as secure:
+                secure.sendall(b"PWD\r\n")
+                return clear, secure.recv(4096)
+        except OSError:
+            return clear, None
+
+    def test_control_nothing_injected(self):
+        clear, reply = self.session_after(b"")
+        self.assertTrue(clear.startswith(b"234 "), clear)
+        self.assertTrue(reply.startswith(b"530 "), reply)
+
+    def test_commands_before_the_handshake_are_not_run(self):
+        login = "USER %s\r\nPASS %s\r\n" % (self.server.user, self.server.password)
+        clear, reply = self.session_after(login.encode())
+        self.assertEqual(clear.count(b"\r\n"), 1, clear)            # the 234 and nothing else
+        self.assertFalse((reply or b"").startswith(b"257"), reply)  # nobody has logged in
+
+
+    def test_a_half_command_before_the_handshake_is_forgotten(self):
+        clear, reply = self.session_after(b"NOOP\r\nXX")
+        self.assertEqual(clear.count(b"\r\n"), 1, clear)
+        self.assertTrue(reply.startswith(b"530 "), reply)           # PWD, not XXPWD (500)
+
+
+class RenameOverAFileFindingTests(FindingCase):
+    server_port = PORT + 9
+    extra_config = {"PERMISSIONS_0": "list,download,upload,rename"}
+
+    def test_control_rename_to_a_new_name(self):
+        make_file(self.server, "mine", 0o644, b"mine")
+        c = self.connect()
+        self.assertEqual(c.cmd("RNFR mine")[0], 350)
+        self.assertEqual(c.cmd("RNTO new")[0], 250)
+
+    def test_rename_does_not_overwrite_without_the_permission(self):
+        make_file(self.server, "mine", 0o644, b"mine")
+        path = make_file(self.server, "other", 0o644, b"other")
+        c = self.connect()
+        data = c.pasv()
+        self.assertEqual(c.cmd("STOR other")[0], 550)               # the same user can not do it with STOR
+        data.close()
+        self.assertEqual(c.cmd("RNFR mine")[0], 350)
+        code, text = c.cmd("RNTO other")
+        self.assertGreaterEqual(code, 500, text)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"other")
+        self.assertEqual(c.cmd("RNTO new")[0], 503)                 # the refusal ends the rename
+
+    def test_rename_does_not_replace_a_link_or_a_directory(self):
+        make_file(self.server, "mine", 0o644, b"mine")
+        os.symlink("nowhere", os.path.join(self.server.home, "link"))
+        make_dir(self.server, "from", 0o755)
+        make_dir(self.server, "empty", 0o755)
+        c = self.connect()
+        for source, destination in (("mine", "link"), ("from", "empty")):
+            self.assertEqual(c.cmd("RNFR " + source)[0], 350)
+            self.assertEqual(c.cmd("RNTO " + destination)[0], 550)
+            self.assertTrue(os.path.exists(os.path.join(self.server.home, source)))
+        self.assertTrue(os.path.islink(os.path.join(self.server.home, "link")))
+
+    def test_rename_to_the_same_name_is_not_an_overwrite(self):
+        make_file(self.server, "mine", 0o644, b"mine")
+        c = self.connect()
+        self.assertEqual(c.cmd("RNFR mine")[0], 350)
+        self.assertEqual(c.cmd("RNTO mine")[0], 250)
+
+
+class RenameWithTheOverwritePermissionTests(FindingCase):
+    server_port = PORT + 9
+    extra_config = {"PERMISSIONS_0": "rename,overwrite"}
+
+    def test_rename_replaces_a_file(self):
+        make_file(self.server, "mine", 0o644, b"mine")
+        path = make_file(self.server, "other", 0o644, b"other")
+        c = self.connect()
+        self.assertEqual(c.cmd("RNFR mine")[0], 350)
+        self.assertEqual(c.cmd("RNTO other")[0], 250)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"mine")
+
+
+class QuitDuringATransferFindingTests(FindingCase):
+    """RFC 959 4.1.1, QUIT: "If file transfer is in progress, the connection will remain open for result response and the
+    server will then close it"."""
+    server_port = PORT + 9
+    extra_config = {"TLS_REQUIRE_SESSION_REUSE": "false"}           # ftplib does not resume the session
+    SIZE = 32 << 20
+
+    def replies_until_closed(self, c):
+        codes = []
+        try:
+            while True:
+                codes.append(c.read_reply()[0])
+        except (EOFError, OSError):
+            return codes
+
+    def test_a_download_ends_before_the_connection_is_closed(self):
+        with open(os.path.join(self.server.home, "big"), "wb") as f:
+            f.truncate(self.SIZE)
+        c = self.connect()
+        data = c.pasv()
+        data.settimeout(10)
+        self.assertEqual(c.cmd("RETR big")[0], 150)
+        c.send("QUIT")
+        received = 0
+        while True:
+            part = data.recv(1 << 20)
+            if not part:
+                break
+            received += len(part)
+        self.assertEqual(received, self.SIZE)
+        self.assertEqual(self.replies_until_closed(c), [226, 221])
+
+    def test_an_upload_ends_before_the_connection_is_closed(self):
+        c = self.connect()
+        data = c.pasv()
+        self.assertEqual(c.cmd("STOR up")[0], 150)
+        data.sendall(b"a" * 1000)
+        c.send("QUIT")
+        time.sleep(0.5)
+        try:
+            for _ in range(20):
+                data.sendall(b"b" * 1000)
+                time.sleep(0.01)
+        except OSError as e:
+            self.fail("the upload was stopped: %r" % e)
+        data.close()
+        self.assertEqual(self.replies_until_closed(c), [226, 221])
+        self.assertEqual(os.path.getsize(os.path.join(self.server.home, "up")), 21000)
+
+    def upload_in_progress(self):
+        c = self.connect()
+        data = c.pasv()
+        self.assertEqual(c.cmd("STOR up")[0], 150)
+        data.sendall(b"a" * 1000)
+        self.addCleanup(data.close)
+        return c, data
+
+    def test_the_commands_after_quit_are_not_run(self):
+        c, data = self.upload_in_progress()
+        c.sock.sendall(b"QUIT\r\nMKD one\r\n")
+        time.sleep(0.3)
+        c.sock.sendall(b"MKD two\r\n")
+        time.sleep(0.3)
+        data.close()
+        self.assertEqual(self.replies_until_closed(c), [226, 221])
+        self.assertEqual(os.listdir(self.server.home), ["up"])
+
+    def test_the_end_of_the_connection_after_quit_stops_the_transfer(self):
+        c, data = self.upload_in_progress()
+        c.send("QUIT")
+        time.sleep(0.2)
+        c.close()
+        data.settimeout(5)
+        try:
+            self.assertEqual(data.recv(1), b"")
+        except ConnectionResetError:
+            pass
+
+    def test_the_other_clients_are_served_meanwhile(self):
+        c, data = self.upload_in_progress()
+        c.send("QUIT")
+        other = self.connect()
+        started = time.monotonic()
+        for _ in range(20):
+            self.assertEqual(other.cmd("NOOP")[0], 200)
+        self.assertLess(time.monotonic() - started, 1)
+        data.close()
+        started = time.monotonic()
+        self.assertEqual(self.replies_until_closed(c), [226, 221])
+        self.assertLess(time.monotonic() - started, 1)              # not at the end of a long wait of the loop
+
+    def test_transfer_and_quit_in_one_packet(self):
+        make_file(self.server, "f", 0o644, b"content")
+        for command, expected in (("RETR f", b"content"), ("NLST", b"f\r\n")):
+            c = self.connect()
+            data = c.pasv()
+            data.settimeout(5)
+            c.sock.sendall(("%s\r\nQUIT\r\n" % command).encode())
+            self.assertEqual(data.recv(100), expected)
+            data.close()
+            self.assertEqual(self.replies_until_closed(c), [150, 226, 221])
+
+    def test_transfer_and_quit_in_one_packet_in_active_mode(self):
+        make_file(self.server, "f", 0o644, b"content")
+        c = self.connect()
+        with socket.create_server((HOST, 0)) as listener:
+            listener.settimeout(5)
+            port = listener.getsockname()[1]
+            self.assertEqual(c.cmd("PORT 127,0,0,1,%d,%d" % (port // 256, port % 256))[0], 200)
+            c.sock.sendall(b"RETR f\r\nQUIT\r\n")
+            data = listener.accept()[0]
+            data.settimeout(5)
+            self.assertEqual(data.recv(100), b"content")
+            data.close()
+        self.assertEqual(self.replies_until_closed(c), [150, 226, 221])
+
+    def test_quit_during_a_transfer_with_tls(self):
+        with open(os.path.join(self.server.home, "big"), "wb") as f:
+            f.truncate(self.SIZE)
+        ftp = ftplib.FTP_TLS(context=tls_client_context(), timeout=10)
+        self.addCleanup(ftp.close)
+        ftp.connect(HOST, self.server_port)
+        try:
+            ftp.login(self.server.user, self.server.password)
+        except ftplib.error_perm as e:
+            self.skipTest("uFTP was built without OpenSSL support (%s)" % e)
+        ftp.prot_p()
+        with ftp.transfercmd("RETR big") as data:
+            ftp.putcmd("QUIT")
+            received = 0
+            while True:
+                part = data.recv(1 << 20)
+                if not part:
+                    break
+                received += len(part)
+        self.assertEqual(received, self.SIZE)
+        self.assertEqual(ftp.getmultiline()[:3], "226")
+        self.assertEqual(ftp.getmultiline()[:3], "221")
+        self.assertRaises(EOFError, ftp.getmultiline)
+
+    def test_quit_does_not_wait_for_ever_for_a_data_connection(self):
+        make_file(self.server, "f", 0o644, b"content")
+        c = self.connect()
+        c.sock.settimeout(15)
+        self.assertEqual(c.cmd("PASV")[0], 227)                     # and nobody connects
+        self.assertEqual(c.cmd("RETR f")[0], 150)
+        started = time.monotonic()
+        c.send("QUIT")
+        self.assertIn(221, self.replies_until_closed(c))
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_quit_with_a_data_connection_and_no_transfer_is_at_once(self):
+        c = self.connect()
+        data = c.pasv()
+        self.addCleanup(data.close)
+        started = time.monotonic()
+        c.send("QUIT")
+        self.assertEqual(self.replies_until_closed(c), [221])
+        self.assertLess(time.monotonic() - started, 1)
+
+
+class SummerTimeFindingTests(FindingCase):
+    server_port = PORT + 9
+    extra_env = {"TZ": "CET-1CEST,M3.5.0,M10.5.0/3"}
+
+    def mdtm(self, when):
+        os.utime(make_file(self.server, "f", 0o644), (when, when))
+        return self.connect().cmd("MDTM f")[1].strip()
+
+    def test_control_mdtm_in_winter(self):
+        self.assertEqual(self.mdtm(calendar.timegm((2026, 1, 10, 12, 0, 0))), "213 20260110120000")
+
+    def test_mdtm_in_summer_is_utc(self):
+        self.assertEqual(self.mdtm(calendar.timegm((2026, 7, 10, 12, 0, 0))), "213 20260710120000")
+
+    def test_the_change_of_the_hour(self):
+        for when in ((2026, 3, 29, 0, 59, 59), (2026, 3, 29, 1, 0, 0), (2026, 10, 25, 0, 30, 0), (2026, 10, 25, 1, 30, 0)):
+            self.assertEqual(self.mdtm(calendar.timegm(when)), "213 %04d%02d%02d%02d%02d%02d" % when)
+
+    def test_the_dates_of_list_are_utc(self):
+        for when, day in (((2026, 7, 10, 22, 30, 0), b"Jul 10 2026"), ((2026, 1, 10, 23, 30, 0), b"Jan 10 2026")):
+            seconds = calendar.timegm(when)
+            os.utime(make_file(self.server, "f", 0o644), (seconds, seconds))
+            c = self.connect()
+            self.assertIn(day, c.download("LIST", c.pasv())[1])
+
+    def test_mfmt_and_mdtm_agree(self):
+        make_file(self.server, "f", 0o644)
+        c = self.connect()
+        self.assertEqual(c.cmd("MFMT 20260710120000 f")[0], 213)
+        self.assertEqual(c.cmd("MDTM f")[1].strip(), "213 20260710120000")
+
+
+class BackslashFindingTests(FindingCase):
+    server_port = PORT + 9
+
+    def test_a_name_with_a_backslash_is_listed_whole(self):
+        make_file(self.server, "a\\b.txt", 0o644)
+        c = self.connect()
+        self.assertEqual(c.cmd("SIZE a\\b.txt")[0], 213)
+        for command in ("NLST", "LIST", "MLSD"):
+            code, listing = c.download(command, c.pasv())
+            self.assertEqual(code, 226)
+            self.assertTrue(listing.endswith(b"a\\b.txt\r\n"), (command, listing))
+
+
+class SiteJobsFindingTests(FindingCase):
+    server_port = PORT + 9
+    JOBS = 66                                                       # the server remembers 64
+
+    @classmethod
+    def setUpClass(cls):
+        work = tempfile.mkdtemp(prefix="uftp-finding-")
+        cls.addClassCleanup(shutil.rmtree, work, ignore_errors=True)
+        script = os.path.join(work, "job.sh")
+        with open(script, "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(script, 0o755)
+        cls.extra_config = {"SITE_COMMAND_j": script, "PERMISSIONS_0": "list,run"}
+        super().setUpClass()
+
+    def test_the_oldest_job_is_the_one_forgotten(self):
+        c = self.connect()
+        jobs = []
+        deadline = time.monotonic() + 40
+        while len(jobs) < self.JOBS:
+            self.assertLess(time.monotonic(), deadline)
+            code, text = c.cmd("SITE RUN j")
+            if code == 250:
+                jobs.append(int(re.search(r"Job (\d+)", text).group(1)))
+            else:
+                time.sleep(0.02)                                    # one job at a time for each user
+        forgotten = [job for job in jobs if c.cmd("SITE STATUS %d" % job)[0] != 250]
+        self.assertEqual(forgotten, jobs[:2])
+
+
+class DaemonReloadFindingTests(unittest.TestCase):
+    server_port = PORT + 10
+
+    def test_the_users_are_read_again_with_a_relative_configuration(self):
+        self.reload_the_users_of_a_daemon(users_file=False)
+
+    def test_the_users_are_read_again_with_a_relative_users_file(self):
+        self.reload_the_users_of_a_daemon(users_file=True)
+
+    def reload_the_users_of_a_daemon(self, users_file):
+        """uFTP started in the folder of its uftpd.cfg, with DAEMON_MODE: the daemon moves to /."""
+        work = tempfile.mkdtemp(prefix="uftp-finding-")
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        os.makedirs(os.path.join(work, "home"))
+        os.makedirs(os.path.join(work, "log"))
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost",
+                        "-keyout", "key.pem", "-out", "cert.pem"], cwd=work, check=True, capture_output=True)
+        with open(os.path.join(work, "uftpd.cfg"), "w") as f:
+            f.write("FTP_PORT = %d\nDAEMON_MODE = true\nRESPAWN_PROCESS = false\nSINGLE_INSTANCE = false\nLOG_FOLDER = ./log/\n"
+                    "MAXIMUM_LOG_FILES = 1\nCERTIFICATE_PATH = cert.pem\nPRIVATE_CERTIFICATE_PATH = key.pem\n"
+                    "USER_0 = first\nPASSWORD_0 = pw\nHOME_0 = ./home/\n" % self.server_port)
+            if users_file:
+                f.write("USERS_FILE = ./users.cfg\n")
+        os.chmod(os.path.join(work, "uftpd.cfg"), 0o600)
+        edited = os.path.join(work, "users.cfg" if users_file else "uftpd.cfg")
+        if users_file:
+            with open(edited, "w") as f:
+                f.write("USER_0 = third\nPASSWORD_0 = pw\nHOME_0 = ./home/\n")
+            os.chmod(edited, 0o600)
+        subprocess.run([DEFAULT_BIN], cwd=work, check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        pid = int(self.log_match(work, r"\[pid (\d+)\] \[INFO\] uFTP .* listening on port").group(1))
+        self.addCleanup(os.kill, pid, signal.SIGKILL)
+        with open(edited, "a") as f:
+            f.write("USER_1 = second\nPASSWORD_1 = pw\nHOME_1 = ./home/\n")
+        os.kill(pid, signal.SIGHUP)
+        line = self.log_match(work, r"SIGHUP: (.*users.*) - File").group(1)
+        self.assertEqual(line, "users read again (%d)" % (3 if users_file else 2))
+        c = FtpControl(self.server_port, "second", PASSWORD)
+        self.addCleanup(c.close)
+        self.assertEqual(c.cmd("PWD")[0], 257)
+
+    def log_match(self, work, expression):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            for path in glob.glob(os.path.join(work, "log", "uftpLog_*")):
+                with open(path, errors="replace") as f:
+                    found = re.search(expression, f.read())
+                if found:
+                    return found
+            time.sleep(0.05)
+        self.fail("not in the log: " + expression)
+
+
+class RfcFindingTests(FindingCase):
+    server_port = PORT + 9
+    extra_config = {"MAXIMUM_LOG_FILES": 1}
+
+    def test_appe_after_rest_is_like_stor_or_is_refused(self):
+        """RFC 3659 5.3: "If APPE (append) is permitted, it MUST act identically to STOR when a restart marker has been set"."""
+        path = make_file(self.server, "f", 0o644, b"0123456789")
+        c = self.connect()
+        data = c.pasv()
+        self.assertEqual(c.cmd("REST 4")[0], 350)
+        code = c.upload("APPE f", data, b"AB")
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"0123AB6789" if code == 226 else b"0123456789")
+
+    def test_appe_after_rest_does_not_make_a_file(self):
+        c = self.connect()
+        data = c.pasv()
+        self.assertEqual(c.cmd("REST 4")[0], 350)
+        self.assertGreaterEqual(c.upload("APPE new", data, b"AB"), 500)     # as STOR
+        self.assertEqual(os.listdir(self.server.home), [])
+
+    def test_rest_is_for_one_appe(self):
+        path = make_file(self.server, "f", 0o644, b"0123456789")
+        c = self.connect()
+        for command, data in (("REST 4", b"AB"), ("REST 0", b"C"), ("NOOP", b"D")):
+            connection = c.pasv()
+            c.cmd(command)
+            self.assertEqual(c.upload("APPE f", connection, data), 226)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"0123AB6789CD")
+
+    def test_an_upload_over_the_end_of_the_file_is_an_error(self):
+        """It left a hole of zeros in the file, with 226 (RFC 3659 5.3, as for RETR)."""
+        for command in ("STOR", "APPE"):
+            for content in (b"0123456789", b""):
+                path = make_file(self.server, "f", 0o644, content)
+                c = self.connect()
+                data = c.pasv()
+                self.assertEqual(c.cmd("REST %d" % (len(content) + 1))[0], 350)
+                self.assertEqual(c.upload(command + " f", data, b"AB"), 554, command)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), content)
+                self.assertEqual(c.upload("STOR f", c.pasv(), b"new"), 226)     # the offset is forgotten
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), b"new")
+
+    def test_control_an_upload_goes_on_from_the_end_of_the_file(self):
+        for command in ("STOR", "APPE"):
+            path = make_file(self.server, "f", 0o644, b"0123456789")
+            c = self.connect()
+            data = c.pasv()
+            self.assertEqual(c.cmd("REST 10")[0], 350)
+            self.assertEqual(c.upload(command + " f", data, b"AB"), 226)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), b"0123456789AB")
+
+    def test_control_rest_at_the_end_of_the_file(self):
+        make_file(self.server, "f", 0o644, b"0123456789")
+        c = self.connect()
+        data = c.pasv()
+        self.assertEqual(c.cmd("REST 10")[0], 350)
+        self.assertEqual(c.download("RETR f", data), (226, b""))
+
+    def test_rest_over_the_end_of_the_file_is_an_error(self):
+        """RFC 3659 5.3: "restart marker out of range [...] will cause that transfer request to be rejected with an error"."""
+        make_file(self.server, "f", 0o644, b"0123456789")
+        c = self.connect()
+        data = c.pasv()
+        self.assertEqual(c.cmd("REST 11")[0], 350)
+        code, received = c.download("RETR f", data)
+        self.assertEqual(received, b"")
+        self.assertGreaterEqual(code, 400)
+        self.assertEqual(c.download("RETR f", c.pasv()), (226, b"0123456789"))      # and the offset is forgotten
+
+    def test_the_names_of_nlst_can_be_used_in_retr(self):
+        """RFC 1123 4.1.2.7: NLST gives "legal pathnames, such that the server can use them directly as the arguments of
+        subsequent data transfer commands"."""
+        make_dir(self.server, "d", 0o755)
+        make_file(self.server, "d/f", 0o644, b"content")
+        c = self.connect()
+        for command in ("NLST d", "NLST d/f"):
+            code, listing = c.download(command, c.pasv())
+            self.assertEqual(code, 226)
+            name = listing.decode().strip()
+            self.assertEqual(c.download("RETR " + name, c.pasv()), (226, b"content"), (command, name))
+
+    def test_the_names_of_nlst_follow_the_argument(self):
+        make_dir(self.server, "d", 0o755)
+        make_dir(self.server, "a b", 0o755)
+        make_file(self.server, "d/f", 0o644)
+        make_file(self.server, "d/.h", 0o644)
+        make_file(self.server, "a b/f", 0o644)
+        c = self.connect()
+        for command, expected in (("NLST", ["a b", "d"]), ("NLST d", ["d/f"]), ("NLST d/", ["d/f"]), ("NLST /d", ["/d/f"]),
+                                  ("NLST -A d", ["d/.h", "d/f"]), ("NLST a b", ["a b/f"]), ("NLST /", ["/a b", "/d"]),
+                                  ("NLST .", ["./a b", "./d"])):
+            code, listing = c.download(command, c.pasv())
+            self.assertEqual((code, listing.decode().splitlines()), (226, expected), command)
+        c.cmd("CWD d")
+        self.assertEqual(c.download("NLST", c.pasv()), (226, b"f\r\n"))
+        self.assertEqual(c.download("NLST ..", c.pasv()), (226, b"../a b\r\n../d\r\n"))
+        self.assertTrue(c.download("LIST /d", c.pasv())[1].endswith(b" f\r\n"))     # LIST and MLSD keep the name alone
+        self.assertTrue(c.download("MLSD /d", c.pasv())[1].endswith(b" f\r\n"))
+
+    def test_mfmt_refuses_a_date_that_does_not_exist(self):
+        path = make_file(self.server, "f", 0o644)
+        before = os.stat(path).st_mtime
+        c = self.connect()
+        for date in ("20260231120000", "20250229120000", "20260431120000", "21000229120000", "20260100120000"):
+            code, text = c.cmd("MFMT %s f" % date)
+            self.assertEqual(code, 501, text)
+        self.assertEqual(os.stat(path).st_mtime, before)
+        self.assertEqual(c.cmd("MFMT 20240229120000 f")[0], 213)    # leap years
+        self.assertEqual(c.cmd("MFMT 20000229120000 f")[0], 213)
+
+    def test_the_log_of_a_refused_mkd_has_the_path(self):
+        self.assertEqual(self.connect().cmd("MKD missing/new")[0], 550)
+        deadline = time.monotonic() + 5
+        while "MKD wrong path" not in self.server.log_folder_text() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        line = [x for x in self.server.log_folder_text().splitlines() if "MKD wrong path" in x][-1]
+        self.assertIn("MKD wrong path: missing/new", line)
 
 
 if __name__ == "__main__":

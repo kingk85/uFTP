@@ -741,8 +741,10 @@ int FTP_WriteMlsdToSocket(ftpDataType *ftpData, int clientId, char *thePath, int
 /* thePath and theOptions are passed by the caller: the data worker passes
    the path and options it was given, STAT its own local copies. The function used to
    read the shared client fields listPath and workerData.ftpCommand, which the control
-   thread frees and rewrites for every LIST/NLST/STAT. */
-int writeListDataInfoToSocket(ftpDataType *ftpData, int clientId, char *thePath, char *theOptions, int *filesNumber, int commandType, DYNMEM_MemoryTable_DataType **memoryTable)
+   thread frees and rewrites for every LIST/NLST/STAT.
+   nameAsTyped (NLST only) is the path as the client wrote it, empty without one: RFC 1123 4.1.2.7, the names of
+   NLST can be used as they are in RETR, so the ones of "NLST dir" are "dir/name" (they used to be "name"). */
+int writeListDataInfoToSocket(ftpDataType *ftpData, int clientId, char *thePath, const char *nameAsTyped, char *theOptions, int *filesNumber, int commandType, DYNMEM_MemoryTable_DataType **memoryTable)
 {
     // a --> include . and ..
     // A --> do not include . and ..
@@ -757,6 +759,9 @@ int writeListDataInfoToSocket(ftpDataType *ftpData, int clientId, char *thePath,
     char **fileList = NULL;
     FILE_GetDirectoryInodeList(thePath, &fileList, &fileAndFoldersCount, 0, theOptions, 0, memoryTable);
     *filesNumber = fileAndFoldersCount;
+
+    int typedLength = (nameAsTyped != NULL) ? (int)strlen(nameAsTyped) : 0;
+    int typedIsDirectory = (typedLength > 0 && FILE_IsDirectory(thePath, 0) == 1);
 
     /* RFC 959: NLST returns pathnames and nothing else, the summary line is for LIST */
     if (commandType == COMMAND_TYPE_LIST)
@@ -835,7 +840,7 @@ int writeListDataInfoToSocket(ftpDataType *ftpData, int clientId, char *thePath,
         data.fileNameWithPath = fileList[i];
         data.fileNameNoPath = FILE_GetFilenameFromPath(fileList[i]);
         data.inodePermissionString = FILE_GetListPermissionsStringFromStat(listingStat, listingStatOk, &linkStat, linkStatOk, memoryTable);
-        data.lastModifiedData = listingStatOk ? FILE_ConvertModifiedTime(listingStat->st_mtime) : 0;
+        data.lastModifiedData = listingStatOk ? listingStat->st_mtime : 0;
 
         if (strlen(data.fileNameNoPath) > 0)
         {
@@ -871,7 +876,7 @@ int writeListDataInfoToSocket(ftpDataType *ftpData, int clientId, char *thePath,
         memset(data.lastModifiedDataString, 0, LIST_DATA_TYPE_MODIFIED_DATA_STR_SIZE);       
 
         struct tm newtime;
-        localtime_r(&data.lastModifiedData, &newtime);
+        gmtime_r(&data.lastModifiedData, &newtime);         /* UTC, as MDTM and MLSD */
         strftime(data.lastModifiedDataString, LIST_DATA_TYPE_MODIFIED_DATA_STR_SIZE, "%b %d %Y", &newtime);
         
         switch (commandType)
@@ -908,7 +913,12 @@ int writeListDataInfoToSocket(ftpDataType *ftpData, int clientId, char *thePath,
             
             case COMMAND_TYPE_NLST:
             {
-            	returnCode = socketWorkerPrintf(ftpData, clientId, "ss", data.fileNameNoPath, "\r\n");
+                if (typedLength == 0)
+                    returnCode = socketWorkerPrintf(ftpData, clientId, "ss", data.fileNameNoPath, "\r\n");
+                else if (typedIsDirectory)
+                    returnCode = socketWorkerPrintf(ftpData, clientId, "ssss", nameAsTyped, nameAsTyped[typedLength - 1] == '/' ? "" : "/", data.fileNameNoPath, "\r\n");
+                else
+                    returnCode = socketWorkerPrintf(ftpData, clientId, "ss", nameAsTyped, "\r\n");
             }
             break;
 
@@ -1208,6 +1218,8 @@ void resetClientData(ftpDataType *data, int clientId, int isInitialization)
     data->clients[clientId].discardLine = 0;
     data->clients[clientId].waitingForWorker = 0;
     data->clients[clientId].resumedCommand = 0;
+    data->clients[clientId].quitRequested = 0;
+    data->clients[clientId].quitRequestedAt = 0;
     data->clients[clientId].telnetState = 0;
     data->clients[clientId].closeTheClient = 0;
     data->clients[clientId].closeReason = NULL;

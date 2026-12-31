@@ -167,6 +167,7 @@ int startDataWorker(ftpDataType *data, int socketId, char *label)
     data->clients[socketId].workerData.interruptedCommand[0] = '\0';
     data->clients[socketId].workerData.dataIsTls = -1;
     __atomic_store_n(&data->clients[socketId].workerData.threadHasFinished, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&data->clients[socketId].dataConnectionOpened, 0, __ATOMIC_RELEASE);
     data->clients[socketId].dataReplyPending = 1;
     data->clients[socketId].transferReplyPending = 0;
 
@@ -189,8 +190,8 @@ int startDataWorker(ftpDataType *data, int socketId, char *label)
 /* Stop the current data channel worker before a new data channel command
    (PASV, EPSV, PORT, EPRT) or ABOR.
 
-   Every FTP command must get exactly one reply (RFC 959). The reply to PASV,
-   EPSV, PORT and EPRT is sent by the worker; when two of these commands arrive
+   Every FTP command must get exactly one reply (RFC 959). The reply to PASV
+   and EPSV is sent by the worker; when two of these commands arrive
    together, the second one can stop the first worker before it has replied.
    In that case the reply of the stopped command is sent here.
 
@@ -1137,10 +1138,13 @@ int siteJobStart(ftpDataType *data, int socketId, int command, const char *param
         if (!siteJobs[i].used)
             slot = i;
     }
-    for (int i = 0; i < SITE_JOBS_KEPT && slot < 0; i++)
+    if (slot < 0)
     {
-        if (siteJobs[i].state != SITE_JOB_RUNNING && (slot < 0 || siteJobs[i].id < siteJobs[slot].id))
-            slot = i;
+        for (int i = 0; i < SITE_JOBS_KEPT; i++)
+        {
+            if (siteJobs[i].state != SITE_JOB_RUNNING && (slot < 0 || siteJobs[i].id < siteJobs[slot].id))
+                slot = i;
+        }
     }
     if (slot < 0)
     {

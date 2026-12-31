@@ -75,6 +75,12 @@ void fdResume(ftpDataType *ftpData, int index);
 void logTlsHandshakeFailure(ftpDataType *ftpData, int clientId, int sslError);
 #endif
 void setTcpNoDelay(int fd);
+/* Active mode: how long the server waits for the client to answer to the data connection. A port that drops what it receives (a firewall)
+   used to keep the worker for the time of the system, about two minutes. */
+#define ACTIVE_CONNECT_TIMEOUT_MS   30000
+/* QUIT during a transfer: how often its end is looked at, and the seconds given to a client that has not opened its passive data connection yet */
+#define QUIT_CHECK_MS               50
+#define QUIT_DATA_CONNECTION_WAIT   5
 int createActiveSocket(int port, char *ipAddress, volatile int *descriptorSlot);
 
 #ifdef IPV6_ENABLED

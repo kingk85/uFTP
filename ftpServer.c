@@ -312,6 +312,7 @@ void initFtpServer(void)
 static int clientHasATransferInProgress(int clientId)
 {
     return ftpData.clients[clientId].jobRunning == 1 || ftpData.clients[clientId].waitingForWorker == 1 ||
+           ftpData.clients[clientId].quitRequested == 1 ||          /* its transfer goes on, or its 221 is about to be written */
            (ftpData.clients[clientId].workerData.threadIsAlive == 1 && ftpData.clients[clientId].workerData.commandReceived == 1);
 }
 
@@ -490,7 +491,7 @@ static char *controlWho(void)
 {
     size_t size = 200 + (size_t)ftpData.connectedClients * 700, used;
     char *text = malloc(size);
-    int now = (int)time(NULL);
+    int now = monotonicSeconds();
 
     if (text == NULL)
         return NULL;

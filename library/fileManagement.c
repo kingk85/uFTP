@@ -36,6 +36,7 @@
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <limits.h>
+#include <pthread.h>
 
 #include "fileManagement.h"
 #include "log.h"
@@ -49,21 +50,6 @@ static int FILE_CompareString(const void * a, const void * b)
     return strcmp (*(const char **) a, *(const char **) b);
 }
 
-
-static time_t convertToUTC(time_t inputTime);
-
-time_t convertToUTC(time_t inputTime) 
-{
-    struct tm utc_tm;         /* gmtime() has one for all the threads */
-    time_t utc_time;
-    gmtime_r(&inputTime, &utc_tm);
-    utc_time = mktime(&utc_tm);
-
-    //my_printf("\nLocal time: %ld", inputTime);
-    //my_printf("\nutc_time time: %ld", utc_time);
-
-    return utc_time;
-}
 
 int FILE_CheckIfLinkExist(const char * filename)
 {
@@ -225,6 +211,34 @@ int FILE_IsFile(const char *TheFileName, int checkExist)
 #define O_LARGEFILE 0
 #endif
 
+/* A regular file, to write in it: mode "ab", "r+b" or "wb", as for fopen(). Anything else gives NULL and errno: the open of a FIFO that nobody
+   reads never ended, with the worker that could not be stopped, and an upload has nothing to do in a device. */
+FILE *FILE_OpenToWrite(const char *path, const char *mode)
+{
+    struct stat info;
+    FILE *file = NULL;
+    int flags = (mode[0] == 'a') ? O_WRONLY | O_CREAT | O_APPEND : (mode[0] == 'w') ? O_WRONLY | O_CREAT | O_TRUNC : O_RDWR;
+    int fd = open(path, flags | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | O_LARGEFILE, 0666);
+    int error;
+
+    if (fd < 0)
+        return NULL;
+
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode))
+        errno = EINVAL;
+    else if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK) == 0)
+        file = fdopen(fd, mode);
+
+    if (file == NULL)
+    {
+        error = errno;
+        close(fd);
+        errno = error;
+    }
+
+    return file;
+}
+
 FILE *FILE_CreateWithMask(const char *path, int mask, const char *mode)
 {
     FILE *file;
@@ -268,9 +282,25 @@ int FILE_MakeDirectory(const char *path, int mask)
     return 0;
 }
 
+/* Which names that start with a dot the options of LIST, NLST and STAT ask for: 'a' = all, 'A' = all but "." and "..", 0 = none.
+   The letter can be anywhere ("la", "al"); with both the last one is used, as ls does. */
+static char hiddenNamesWanted(const char *commandOps)
+{
+    char wanted = 0;
+
+    for (; commandOps != NULL && *commandOps != 0; commandOps++)
+    {
+        if (*commandOps == 'a' || *commandOps == 'A')
+            wanted = *commandOps;
+    }
+
+    return wanted;
+}
+
 void FILE_GetDirectoryInodeList(char * DirectoryInodeName, char *** InodeList, int * FilesandFolders, int Recursive, char * commandOps, int checkIfInodeExist, DYNMEM_MemoryTable_DataType ** memoryTable)
 {
     int FileAndFolderIndex = *FilesandFolders;
+    const char hiddenNames = hiddenNamesWanted(commandOps);
     my_printf("\nLIST DETAILS OF: %s", DirectoryInodeName);
     my_printf("\ncommandOps: %s", commandOps);
 
@@ -284,21 +314,18 @@ void FILE_GetDirectoryInodeList(char * DirectoryInodeName, char *** InodeList, i
     {
         DIR *TheDirectory;
         struct dirent *dir;
+        int previousCancelState;            /* readdir() and closedir() can be cancellation points: the directory would stay open */
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previousCancelState);
         TheDirectory = opendir(DirectoryInodeName);
         if (TheDirectory)
         {
             while ((dir = readdir(TheDirectory)) != NULL)
             {
-                //
-                if ((dir->d_name[0] == '.' && strnlen(dir->d_name, 2) == 1) && (commandOps == NULL || commandOps[0] != 'a'))
-                    continue;
-
-                // 
-                if ((dir->d_name[0] == '.' && dir->d_name[1] == '.' && strnlen(dir->d_name, 3) == 2) && (commandOps == NULL || commandOps[0] != 'a'))
+                if ((strcmp(dir->d_name, ".") == 0 || strcmp(dir->d_name, "..") == 0) && hiddenNames != 'a')
                     continue;
 
                 //Skips all files and dir starting with .
-                if ((dir->d_name[0] == '.' && commandOps == NULL) || (dir->d_name[0] == '.' && commandOps[0] != 'a'  && commandOps[0] != 'A'))
+                if (dir->d_name[0] == '.' && hiddenNames == 0)
                     continue;
 
                 char thePathToCheck[PATH_MAX];
@@ -348,6 +375,7 @@ void FILE_GetDirectoryInodeList(char * DirectoryInodeName, char *** InodeList, i
             }
             closedir(TheDirectory);
         }
+        pthread_setcancelstate(previousCancelState, NULL);
 
         qsort ((*InodeList), *FilesandFolders, sizeof (const char *), FILE_CompareString);
     }
@@ -378,6 +406,8 @@ int FILE_GetDirectoryInodeCount(char * DirectoryInodeName)
 
     DIR *TheDirectory;
     struct dirent *dir;
+    int previousCancelState;                /* see FILE_GetDirectoryInodeList */
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previousCancelState);
     TheDirectory = opendir(DirectoryInodeName);
 
     if (TheDirectory)
@@ -396,6 +426,7 @@ int FILE_GetDirectoryInodeCount(char * DirectoryInodeName)
         
         closedir(TheDirectory);
     }
+    pthread_setcancelstate(previousCancelState, NULL);
 
     return FileAndFolderIndex;
 }
@@ -456,7 +487,7 @@ char * FILE_GetFilenameFromPath(char * FileName)
 	char * TheStr = FileName;
 	for (int i = 0; i< strlen(FileName); i++)
 		{
-		if (FileName[i] == '/' || FileName[i] == '\\')
+		if (FileName[i] == '/')         /* a backslash is a character of the name */
 		{
 			TheStr = FileName+i+1;
 			}
@@ -669,9 +700,13 @@ char * FILE_GetOwnerFromId(uid_t uid, DYNMEM_MemoryTable_DataType **memoryTable)
     if (cachedUidValid == 1 && cachedUid == uid)
         return ownerNameOrId(cachedUserName[0] != 0 ? cachedUserName : NULL, (unsigned long)uid, memoryTable);
 
-    /* an error (ERANGE for a very long entry, ...) is shown as the id too */
+    /* The worker of a listing is stopped with pthread_cancel (ABOR, a new PASV...), and not in here: the system opens files and sockets to
+       find the name, and the one in use stayed open for ever. An error (ERANGE for a very long entry, ...) is shown as the id too. */
+    int previousCancelState;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previousCancelState);
     if (getpwuid_r(uid, &pd, pwdbuffer, sizeof(pwdbuffer), &result) != 0)
         result = NULL;
+    pthread_setcancelstate(previousCancelState, NULL);
 
     cachedUid = uid;
     cachedUidValid = 1;
@@ -691,8 +726,11 @@ char * FILE_GetGroupOwnerFromId(gid_t gid, DYNMEM_MemoryTable_DataType **memoryT
     if (cachedGidValid == 1 && cachedGid == gid)
         return ownerNameOrId(cachedGroupName[0] != 0 ? cachedGroupName : NULL, (unsigned long)gid, memoryTable);
 
+    int previousCancelState;            /* see FILE_GetOwnerFromId */
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &previousCancelState);
     if (getgrgid_r(gid, &grp, grpbuffer, sizeof(grpbuffer), &result) != 0)
         result = NULL;
+    pthread_setcancelstate(previousCancelState, NULL);
 
     cachedGid = gid;
     cachedGidValid = 1;
@@ -723,12 +761,8 @@ char * FILE_GetGroupOwner(char *fileName, DYNMEM_MemoryTable_DataType **memoryTa
     return FILE_GetGroupOwnerFromId(info.st_gid, memoryTable);
 }
 
-/* The modification time of a file as the listings show it (see FILE_GetLastModifiedData). */
-time_t FILE_ConvertModifiedTime(time_t modified)
-{
-    return convertToUTC(modified);
-}
-
+/* The modification time of a file, 0 if it can not be read. It is to be shown with gmtime_r(): the dates of FTP are UTC (RFC 3659 2.3). It
+   used to be moved by the offset of the time zone for localtime_r(), and was one hour wrong for the dates in summer time. */
 time_t FILE_GetLastModifiedData(char *path)
 {
     struct stat statbuf;
@@ -738,7 +772,7 @@ time_t FILE_GetLastModifiedData(char *path)
     	return theTime;
     }
 
-    return convertToUTC(statbuf.st_mtime);
+    return statbuf.st_mtime;
 }
 
 void FILE_AppendToString(char ** sourceString, char *theString, DYNMEM_MemoryTable_DataType ** memoryTable)

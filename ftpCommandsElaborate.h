@@ -96,6 +96,8 @@ int notLoggedInMessage(ftpDataType * data, int socketId);
 int invalidCommandResponse(ftpDataType *data, int socketId);
 int parseCommandRmd(ftpDataType * data, int socketId);
 int parseCommandQuit(ftpDataType * data, int socketId);
+int transferIsInProgress(ftpDataType *data, int socketId);
+int answerQuit(ftpDataType *data, int socketId);
 int parseCommandSize(ftpDataType * data, int socketId);
 int parseCommandStor(ftpDataType * data, int socketId);
 int parseCommandCwd(ftpDataType * data, int socketId);

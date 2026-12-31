@@ -50,6 +50,7 @@
 #include "openSsl.h"
 #include "addressKey.h"
 #include "addressTable.h"
+#include "daemon.h"
 #include "log.h"
 
 #include "debug_defines.h"
@@ -434,7 +435,7 @@ static ssize_t writeDataChannelBuffer(ftpDataType *ftpData, int clientId, const 
             {
                 total += written;
                 /* a long listing to a slow client is not idle */
-                ftpData->clients[clientId].lastActivityTimeStamp = (int)time(NULL);
+                ftpData->clients[clientId].lastActivityTimeStamp = monotonicSeconds();
                 continue;
             }
             if (written < 0 && errno == EINTR)
@@ -920,6 +921,60 @@ int createPassiveSocket(int port, volatile int *descriptorSlot)
 
 #endif
 
+/* connect() with a limit (ACTIVE_CONNECT_TIMEOUT_MS). The socket is blocking again when it is connected. 0, or -1 with errno set.
+   The worker can be stopped while it waits in poll(): its cleanup closes the socket (descriptorSlot). */
+static int connectWithLimit(int sockfd, const struct sockaddr *address, socklen_t addressLength)
+{
+    struct timespec now;
+    long long int deadline, left;
+    int flags = fcntl(sockfd, F_GETFL, 0);
+    int connectError = 0;
+    socklen_t errorLength = sizeof(connectError);
+
+    if (flags == -1 || fcntl(sockfd, F_SETFL, flags | O_NONBLOCK) == -1)
+        return -1;
+
+    if (connect(sockfd, address, addressLength) < 0)
+    {
+        /* interrupted by a signal: the connection goes on by itself, as with EINPROGRESS */
+        if (errno != EINPROGRESS && errno != EINTR)
+            return -1;
+
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        deadline = (long long int)now.tv_sec * 1000 + now.tv_nsec / 1000000 + ACTIVE_CONNECT_TIMEOUT_MS;
+
+        while (1)
+        {
+            struct pollfd waiting = {sockfd, POLLOUT, 0};
+            int ready;
+
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            left = deadline - ((long long int)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+            ready = poll(&waiting, 1, left > 0 ? (int)left : 0);
+
+            if (ready > 0)
+                break;
+            if (ready == 0)
+            {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            if (errno != EINTR)
+                return -1;
+        }
+
+        if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &connectError, &errorLength) < 0)
+            return -1;
+        if (connectError != 0)
+        {
+            errno = connectError;
+            return -1;
+        }
+    }
+
+    return fcntl(sockfd, F_SETFL, flags) == -1 ? -1 : 0;
+}
+
 #ifdef IPV6_ENABLED
 int createActiveSocketV6(int port, char *ipAddress, volatile int *descriptorSlot)
 {
@@ -954,7 +1009,8 @@ int createActiveSocketV6(int port, char *ipAddress, volatile int *descriptorSlot
 	}
 #endif
 
-    // Prepare the sockaddr structure
+    // Prepare the sockaddr structure (the scope and the flow too: they were what was on the stack)
+    memset(&serv_addr6, 0, sizeof(serv_addr6));
     if (inet_pton(AF_INET6, ipAddress, &serv_addr6.sin6_addr) == 1) 
 	{
         serv_addr6.sin6_family = AF_INET6;
@@ -970,7 +1026,7 @@ int createActiveSocketV6(int port, char *ipAddress, volatile int *descriptorSlot
     }
 
     // Connect to server (errno is kept for the caller, which logs it with the client)
-    if (connect(sockfd, serv_addr_any, sizeof(serv_addr6)) < 0) 
+    if (connectWithLimit(sockfd, serv_addr_any, sizeof(serv_addr6)) < 0)
 	{
 		int connectError = errno;
 		my_printfError("Connection failed");
@@ -1052,15 +1108,13 @@ int createActiveSocket(int port, char *ipAddress, volatile int *descriptorSlot)
 #endif
   
 
-  if(connect(sockfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0)
+  // errno is kept for the caller, which logs it with the client
+  if(connectWithLimit(sockfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) < 0)
   {
+     int connectError = errno;
      my_printf("\n3 Error : Connect Failed \n");
-
-   	  if (sockfd != -1)
-   	  {
-   		closeSocketOfTheWorker(sockfd, descriptorSlot);
-   	  }
-
+     closeSocketOfTheWorker(sockfd, descriptorSlot);
+     errno = connectError;
      return -1;
   }
 
@@ -1243,7 +1297,7 @@ void closeClient(ftpDataType * ftpData, int processingSocket)
     {
         LOG_ACCESS(ftpData, processingSocket, "connection closed: %s (after %d s)",
                    client->closeReason != NULL ? client->closeReason : "closed by the server",
-                   (int)time(NULL) - (int)client->connectionTimeStamp);
+                   monotonicSeconds() - (int)client->connectionTimeStamp);
     }
 
     if (ftpData->clients[processingSocket].workerData.threadIsAlive == 1)
@@ -1261,7 +1315,7 @@ void closeClient(ftpDataType * ftpData, int processingSocket)
 void checkClientConnectionTimeout(ftpDataType * ftpData)
 {
     int processingSock;
-    int now = (int)time(NULL);
+    int now = monotonicSeconds();
 
     for (processingSock = 0; processingSock < ftpData->ftpParameters.maxClients; processingSock++)
     {
@@ -1325,7 +1379,7 @@ void checkClientConnectionTimeout(ftpDataType * ftpData)
 void flushLoginWrongTriesData(ftpDataType * ftpData)
 {
     static time_t last = 0;
-    time_t now = time(NULL);
+    time_t now = monotonicSeconds();
 
     (void)ftpData;
     if (now - last >= 60)
@@ -1431,6 +1485,12 @@ int waitForClientEvents(ftpDataType * ftpData)
         if (ftpData->clients[i].closeTheClient == 1 && ftpData->clients[i].jobRunning == 0 && ftpData->clients[i].waitingForWorker == 0)
         {
             timeoutMilliseconds = 0;
+        }
+
+        /* QUIT during a transfer: the connection is closed soon after the end of the transfer */
+        if (ftpData->clients[i].quitRequested == 1 && timeoutMilliseconds > QUIT_CHECK_MS)
+        {
+            timeoutMilliseconds = QUIT_CHECK_MS;
         }
     }
 
@@ -1547,7 +1607,7 @@ static int connectionRateIsExceeded(ftpDataType * ftpData, const char *address)
     }
 
     addressKey(address, key, sizeof(key));
-    return addressNewConnection(key, CONNECTION_RATE_WINDOW, time(NULL)) > ftpData->ftpParameters.maximumConnectionRatePerIp;
+    return addressNewConnection(key, CONNECTION_RATE_WINDOW, monotonicSeconds()) > ftpData->ftpParameters.maximumConnectionRatePerIp;
 }
 
 /* A connection that gets no slot: the reply and the end (it used to take a slot until the next turn of the loop, up to 10 seconds) */
@@ -1745,9 +1805,9 @@ int evaluateClientSocketConnection(ftpDataType * ftpData)
            &client->serverIpV4AddressInteger[2], &client->serverIpV4AddressInteger[3]);
 #endif
 
-    client->connectionTimeStamp = (int)time(NULL);
-    client->lastActivityTimeStamp = (int)time(NULL);
-    client->loginTimerStart = (int)time(NULL);
+    client->connectionTimeStamp = monotonicSeconds();
+    client->lastActivityTimeStamp = monotonicSeconds();
+    client->loginTimerStart = monotonicSeconds();
 
     client->accessLogged = 1;
     client->connectionId = ++lastConnectionId;
@@ -1877,6 +1937,7 @@ int acceptSSLConnection(int theSocketId, ftpDataType * ftpData)
 
     while (1)
     {
+        ERR_clear_error();
         rc = SSL_accept(ssl);
 
         if (rc == 1)

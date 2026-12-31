@@ -108,6 +108,21 @@ class FtpControl:
         code, text = self.read_reply()
         return code, b"".join(chunks)
 
+    def active_download(self, command, listener):
+        """After PORT or EPRT: the server connects when the command arrives. (final code, bytes)."""
+        code, text = self.cmd(command)
+        if code != 150:
+            return code, b""
+        data_sock, _ = listener.accept()
+        chunks = []
+        while True:
+            chunk = data_sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        data_sock.close()
+        return self.read_reply()[0], b"".join(chunks)
+
     def upload(self, command, data_sock, payload):
         code, text = self.cmd(command)
         if code != 150:

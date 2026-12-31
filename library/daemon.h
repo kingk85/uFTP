@@ -33,7 +33,10 @@ int isProcessAlreadyRunning(void);
 void daemonize(const char *cmd);
 void respawnProcess(void);
 void *watchDog(void * arg);
-void updateWatchDogTime(int theTime);
+/* Seconds of a clock that only goes on: for every "how long ago". time() moves with the clock of the system (NTP, an administrator, a device
+   without a battery): one minute forward was enough for the watchdog to stop the server. */
+int monotonicSeconds(void);
+void updateWatchDogTime(int theTime);  /* monotonicSeconds() */
 int watchDogAge(void);                 /* seconds since the last turn of the control loop */
 
 #ifdef __cplusplus

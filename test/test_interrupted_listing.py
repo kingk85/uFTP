@@ -82,7 +82,7 @@ class InterruptedListingTests(unittest.TestCase):
                 data.close()
                 self.assertEqual(c.read_reply()[0], 426)
                 self.assertEqual(c.cmd("NOOP")[0], 200)          # the replies are in step
-                self.assertEqual(self.names(c, tls), b"one\r\n")
+                self.assertEqual(self.names(c, tls), b"few/one\r\n")
         self.assertEqual(c.cmd("QUIT")[0], 221)
 
     def test_the_client_closes(self):
@@ -105,7 +105,7 @@ class InterruptedListingTests(unittest.TestCase):
         time.sleep(0.2)
         data.close()
         self.assertEqual([c.read_reply()[0] for _ in range(4)], [150, 200, 257, 426])
-        self.assertEqual(self.names(c, False), b"one\r\n")
+        self.assertEqual(self.names(c, False), b"few/one\r\n")
 
     def test_the_control_connection_goes_away_too(self):
         for reset in (False, True):
@@ -121,7 +121,7 @@ class InterruptedListingTests(unittest.TestCase):
         time.sleep(2)
         self.assertTrue(self.server.is_running())
         self.assertLess(len(os.listdir("/proc/%d/task" % self.server.process.pid)), 5)
-        self.assertEqual(self.names(self.client(False), False), b"one\r\n")
+        self.assertEqual(self.names(self.client(False), False), b"few/one\r\n")
 
 
 if __name__ == "__main__":

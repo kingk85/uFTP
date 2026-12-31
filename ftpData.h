@@ -386,6 +386,10 @@ struct clientData
        theCommandReceived or to close the connection: its input is not read, the other clients are served */
     int waitingForWorker;
     int resumedCommand;                  /* the command is being run again after that wait */
+    /* 1 after a QUIT that came during a transfer: no other command is run, and the connection is closed when the transfer has ended */
+    int quitRequested;
+    time_t quitRequestedAt;
+    int dataConnectionOpened;            /* __atomic: the worker in use has got its data connection */
     int pamStage;                        /* PASS with PAM: 0 nothing, 1 the check is running, 2 its answer is in pamResult */
     int pamResult;
     int passwordStage;                   /* PASS with a hashed password: 0 nothing, 1 the check is running, 2 its answer is in passwordResult */
@@ -458,7 +462,7 @@ struct clientData
     unsigned long connectionId;             /* of this connection: never used again while the server runs */
     char transferCommand[8];                /* the last transfer command given to the worker (its path is fileToRetr, fileToStor or listPath) */
     /* 1 between the start of a data channel worker and the moment it has sent its
-       reply (227, 229 or 200), see replaceDataWorker() */
+       reply (227 or 229; for PORT and EPRT, the 200 of the control thread), see replaceDataWorker() */
     _Atomic int dataReplyPending;
     /* 1 between the 150 of a transfer command and the final reply of the worker (226, 426, 553...):
        a worker stopped in between has left its client without one, see endSessionForNewUser() */
@@ -546,7 +550,7 @@ int setRandomicPort(ftpDataType *data, int socketPosition);
    entry is neither a file nor a directory (it is not listed), -1 if the buffer is too small. */
 int FTP_FormatMlsxFacts(char *out, size_t outSize, const struct stat *info, int facts, int uid, int gid, int canWriteParent);
 int FTP_WriteMlsdToSocket(ftpDataType *data, int clientId, char *thePath, int facts, int *filesNumber, DYNMEM_MemoryTable_DataType **memoryTable);
-int writeListDataInfoToSocket(ftpDataType *data, int clientId, char *thePath, char *theOptions, int *filesNumber, int commandType, DYNMEM_MemoryTable_DataType **memoryTable);
+int writeListDataInfoToSocket(ftpDataType *data, int clientId, char *thePath, const char *nameAsTyped, char *theOptions, int *filesNumber, int commandType, DYNMEM_MemoryTable_DataType **memoryTable);
 
 void deleteListDataInfoVector(DYNV_VectorGenericDataType *theVector);
 void resetWorkerData(ftpDataType *data, int clientId, int isInitialization);

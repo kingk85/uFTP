@@ -139,13 +139,28 @@ static void commandIsFinished(ftpDataType *ftpData, int sock, int commandProcess
     }
     else if (commandProcessStatus == FTP_COMMAND_PROCESSED)
     {
-        ftpData->clients[sock].lastActivityTimeStamp = (int)time(NULL);
+        ftpData->clients[sock].lastActivityTimeStamp = monotonicSeconds();
     }
     else if (commandProcessStatus == FTP_COMMAND_PROCESSED_WRITE_ERROR)
     {
         ftpData->clients[sock].closeTheClient = 1;
         my_printf("\n Write error WARNING!");
     }
+}
+
+/* What came in clear text after AUTH TLS, before the handshake, is thrown away: anybody on the network can add it to the packet of
+   the client, and it used to be run (a login put there was still valid in the TLS session). 1 if the last command started TLS. */
+static int tlsHasStarted(ftpDataType *ftpData, int sock, int wasClear, int bytesLeft)
+{
+    clientDataType *client = &ftpData->clients[sock];
+
+    if (wasClear == 0 || (client->tlsIsNegotiating == 0 && client->tlsIsEnabled == 0))
+        return 0;
+
+    if (bytesLeft > 0)
+        LOG_CLIENT(ftpData, sock, LOG_SECURITY_PREFIX, "%d bytes in clear text after AUTH TLS thrown away", bytesLeft);
+    client->telnetState = 0;
+    return 1;
 }
 
 /* The bytes that a client has sent: split in commands, each one processed. When a command goes to a thread of its own (FTP_COMMAND_DEFERRED) the
@@ -161,8 +176,9 @@ static void consumeClientBytes(ftpDataType *ftpData, int sock, const char *bytes
         /* A reply could not be written (the client does not read): the client is going to be closed,
            and every command of the same buffer that followed waited again for the write, up to the
            timeout each, with the whole server stopped (a client that sends HELP a few hundred times
-           and reads nothing stopped it for about a minute). */
-        if (client->closeTheClient == 1)
+           and reads nothing stopped it for about a minute). Nothing is run after QUIT, also when it
+           waits for the end of a transfer. */
+        if (client->closeTheClient == 1 || client->quitRequested == 1)
         {
             break;
         }
@@ -191,6 +207,8 @@ static void consumeClientBytes(ftpDataType *ftpData, int sock, const char *bytes
 
             if (bytes[i] == '\n')
             {
+                int wasClear = (client->tlsIsEnabled == 0);
+
                 client->socketCommandReceived = 1;
                 commandProcessStatus = processCommand(sock, ftpData);
 
@@ -220,6 +238,9 @@ static void consumeClientBytes(ftpDataType *ftpData, int sock, const char *bytes
                 }
 
                 commandIsFinished(ftpData, sock, commandProcessStatus);
+
+                if (tlsHasStarted(ftpData, sock, wasClear, length - (i + 1)) == 1)
+                    return;
             }
         }
         else
@@ -296,7 +317,7 @@ static void completeSlowJob(ftpDataType *ftpData, int sock)
 
     client->commandIndex = 0;
     memset(client->theCommandReceived, 0, CLIENT_COMMAND_STRING_SIZE+1);
-    client->lastActivityTimeStamp = (int)time(NULL);
+    client->lastActivityTimeStamp = monotonicSeconds();
     fdResume(ftpData, sock);
 
     commandIsFinished(ftpData, sock, status);
@@ -308,6 +329,7 @@ static void completeSlowJob(ftpDataType *ftpData, int sock)
 static void resumeCommand(ftpDataType *ftpData, int sock)
 {
     int status;
+    int wasClear = (ftpData->clients[sock].tlsIsEnabled == 0);
 
     fdResume(ftpData, sock);
     ftpData->clients[sock].resumedCommand = 1;
@@ -320,13 +342,22 @@ static void resumeCommand(ftpDataType *ftpData, int sock)
         return;
 
     commandIsFinished(ftpData, sock, status);
+
+    if (tlsHasStarted(ftpData, sock, wasClear, ftpData->clients[sock].pendingInputLength) == 1)
+    {
+        free(ftpData->clients[sock].pendingInput);
+        ftpData->clients[sock].pendingInput = NULL;
+        ftpData->clients[sock].pendingInputLength = 0;
+        return;
+    }
+
     processPendingInput(ftpData, sock);
 }
 
 void evaluateControlChannel(ftpDataType *ftpData)
 {
     //Update watchdog timer
-   	updateWatchDogTime((int)time(NULL));
+   	updateWatchDogTime(monotonicSeconds());
 
     //debug memory usage
     memoryDebug(ftpData);
@@ -372,6 +403,14 @@ void evaluateControlChannel(ftpDataType *ftpData)
             continue;
         }
 
+        /* QUIT during a transfer (RFC 959 4.1.1): the 221 and the end of the connection come after the reply of the transfer. The socket is
+           still read meanwhile, below: a client that goes away stops its transfer. */
+        if (ftpData->clients[processingSock].quitRequested == 1 && transferIsInProgress(ftpData, processingSock) == 0)
+        {
+            answerQuit(ftpData, processingSock);
+            continue;
+        }
+
         /* a command waits for the end of the data worker: this client is not read until it has ended */
         if (ftpData->clients[processingSock].waitingForWorker == 1)
         {
@@ -394,6 +433,8 @@ void evaluateControlChannel(ftpDataType *ftpData)
         #ifdef OPENSSL_ENABLED
             if (ftpData->clients[processingSock].tlsIsNegotiating == 1)
             {
+                /* SSL_get_error() looks at the errors of the thread: one left by another client would be taken for one of this */
+                ERR_clear_error();
                 int returnCode = SSL_accept(ftpData->clients[processingSock].ssl);
 
                 if (returnCode <= 0)
@@ -413,10 +454,10 @@ void evaluateControlChannel(ftpDataType *ftpData)
                         logTlsHandshakeFailure(ftpData, processingSock, sslError);
                         markClientForClosing(ftpData, processingSock, "TLS handshake failed");
                     }
-                    else if ( ((int)time(NULL) - ftpData->clients[processingSock].tlsNegotiatingTimeStart) > TLS_NEGOTIATING_TIMEOUT )
+                    else if ( (monotonicSeconds() - ftpData->clients[processingSock].tlsNegotiatingTimeStart) > TLS_NEGOTIATING_TIMEOUT )
                     {
                         markClientForClosing(ftpData, processingSock, "TLS handshake not completed in time");
-                        //my_printf("\nTLS timeout closing the client time:%lld, start time: %lld..", (int)time(NULL), ftpData->clients[processingSock].tlsNegotiatingTimeStart);
+                        //my_printf("\nTLS timeout closing the client time:%lld, start time: %lld..", monotonicSeconds(), ftpData->clients[processingSock].tlsNegotiatingTimeStart);
                     }
                 }
                 else
@@ -452,6 +493,7 @@ void evaluateControlChannel(ftpDataType *ftpData)
                 (peeked == 1 && firstByte >= 0x14 && firstByte <= 0x17))
             {
                 pthread_mutex_lock(&ftpData->clients[processingSock].writeMutex);
+                ERR_clear_error();
                 int shutdownReturn = SSL_shutdown(ftpData->clients[processingSock].ssl);
                 int shutdownError = (shutdownReturn < 0) ? SSL_get_error(ftpData->clients[processingSock].ssl, shutdownReturn) : SSL_ERROR_NONE;
                 pthread_mutex_unlock(&ftpData->clients[processingSock].writeMutex);
@@ -490,6 +532,7 @@ void evaluateControlChannel(ftpDataType *ftpData)
                     poll(NULL, 0, 1);
                     continue;
                 }
+                ERR_clear_error();           /* the errors of the clients served before this one */
                 ftpData->clients[processingSock].bufferIndex = SSL_read(ftpData->clients[processingSock].ssl, ftpData->clients[processingSock].buffer, CLIENT_BUFFER_STRING_SIZE);
                 pthread_mutex_unlock(&ftpData->clients[processingSock].writeMutex);
                 #endif

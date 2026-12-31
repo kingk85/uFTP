@@ -23,6 +23,7 @@ enum { SYSLOG_PRIORITY_INFO = LOG_INFO, SYSLOG_PRIORITY_DEBUG = LOG_DEBUG };
 
 #include "signals.h"
 #include "log.h"
+#include "daemon.h"
 #include "../debugHelper.h"
 #include "dynamicVectors.h"
 #include "fileManagement.h"
@@ -631,10 +632,18 @@ static unsigned long long logMessageHash(const char *message, const char *file, 
     return hash ^ (unsigned long long)line;
 }
 
+/* How long ago a line was written is not measured with the clock of the system: when it goes back, the lines that are repeated were left out
+   until it had come again to where it was. Never 0, which is an entry not in use. */
+static time_t logRepeatNow(void)
+{
+    return (time_t)monotonicSeconds() + LOG_REPEAT_INTERVAL;
+}
+
 /* Called with logMutex held. Returns 0 if the message must not be written now,
    otherwise 1 and *suppressed = copies left out since it was last written. */
-static int logRepeatCheck(unsigned long long hash, time_t now, unsigned long *suppressed, const char *text)
+static int logRepeatCheck(unsigned long long hash, unsigned long *suppressed, const char *text)
 {
+    time_t now = logRepeatNow();
     struct logRepeatEntry *oldest = &logRepeatTable[0];
 
     for (int i = 0; i < LOG_REPEAT_TABLE_SIZE; i++)
@@ -692,7 +701,7 @@ static int logEmitLocked(const char *entry, time_t now)
 void logFlushRepeated(void)
 {
     int wake = 0;
-    time_t now = time(NULL);
+    time_t now = time(NULL), repeatNow = logRepeatNow();
     struct tm tm_now;
 
     if (maxLogFiles <= 0)
@@ -706,7 +715,7 @@ void logFlushRepeated(void)
         struct logRepeatEntry *entry = &logRepeatTable[i];
         char line[512];
 
-        if (entry->suppressed == 0 || now - entry->lastWritten < LOG_REPEAT_INTERVAL)
+        if (entry->suppressed == 0 || repeatNow - entry->lastWritten < LOG_REPEAT_INTERVAL)
             continue;
 
         strftime(line, sizeof(line), "%Y-%m-%d_%H:%M:%S: ", &tm_now);
@@ -725,7 +734,7 @@ void logFlushRepeated(void)
         wake |= logEmitLocked(line, now);
 
         entry->suppressed = 0;
-        entry->lastWritten = now;
+        entry->lastWritten = repeatNow;
     }
 
     pthread_mutex_unlock(&logMutex);
@@ -774,7 +783,7 @@ static void logMessageWrite(const char* message, const char* file, int line, con
     /* Identical lines are grouped, except the access records of logged in users: each
        login, transfer and file change is an event of its own, with its own time (it used
        to be grouped like the lines that an outsider can repeat at will). */
-    if (!isAccessRecord && logRepeatCheck(logMessageHash(message, file, line), now, &suppressed, message) == 0)
+    if (!isAccessRecord && logRepeatCheck(logMessageHash(message, file, line), &suppressed, message) == 0)
     {
         pthread_mutex_unlock(&logMutex);
         return;

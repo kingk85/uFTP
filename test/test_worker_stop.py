@@ -49,14 +49,36 @@ size_t fwrite(const void *buffer, size_t size, size_t count, FILE *file)
 """
 
 
-class HangingDiskCase(unittest.TestCase):
+# the search of the name of an owner, which can use a socket of the system (nscd, systemd, LDAP...) and takes its time
+SLOW_NAMES = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pwd.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <unistd.h>
+int getpwuid_r(uid_t uid, struct passwd *entry, char *buffer, size_t size, struct passwd **result)
+{
+    int (*real)(uid_t, struct passwd *, char *, size_t, struct passwd **) =
+        (int (*)(uid_t, struct passwd *, char *, size_t, struct passwd **))dlsym(RTLD_NEXT, "getpwuid_r");
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    usleep(200000);
+    close(fd);
+    return real(uid, entry, buffer, size, result);
+}
+"""
+
+
+class PreloadCase(unittest.TestCase):
+    SOURCE = PRELOAD
+
     @classmethod
     def setUpClass(cls):
         cls.work = tempfile.mkdtemp(prefix="uftp-worker-")
         cls.addClassCleanup(shutil.rmtree, cls.work, ignore_errors=True)
         source, cls.library = os.path.join(cls.work, "p.c"), os.path.join(cls.work, "p.so")
         with open(source, "w") as f:
-            f.write(PRELOAD)
+            f.write(cls.SOURCE)
         try:
             subprocess.run(["cc", "-shared", "-fPIC", "-o", cls.library, source, "-ldl"], check=True, capture_output=True)
         except (OSError, subprocess.CalledProcessError) as e:
@@ -81,6 +103,30 @@ class HangingDiskCase(unittest.TestCase):
         c.login()
         return c
 
+
+class SlowNamesCase(PreloadCase):
+    SOURCE = SLOW_NAMES
+
+    def test_a_listing_stopped_during_the_search_of_the_owner_keeps_nothing_open(self):
+        server = self.start()
+        c = self.client(server)
+        open(os.path.join(server.home, "f"), "w").close()
+        descriptors = "/proc/%d/fd" % server.process.pid
+        self.assertEqual(c.download("LIST", c.pasv())[0], 226)
+        before = len(os.listdir(descriptors))
+        for _ in range(8):
+            data = c.pasv()
+            self.assertEqual(c.cmd("LIST")[0], 150)
+            time.sleep(0.05)
+            c.send("ABOR")
+            self.assertIn(c.read_reply()[0], (226, 426))
+            self.assertEqual(c.read_reply()[0], 226)
+            data.close()
+        self.assertEqual(c.cmd("NOOP")[0], 200)
+        self.assertLessEqual(len(os.listdir(descriptors)), before)
+
+
+class HangingDiskCase(PreloadCase):
     def hang(self, c, tls=False):
         """An upload whose worker is inside the write."""
         if tls:
@@ -173,9 +219,9 @@ class HangingDiskCase(unittest.TestCase):
     def test_two_commands_that_stop_the_worker(self):
         """Each one gets its reply: the first PASV 227, or 425 if the second one was faster."""
         _, c = self.check("PASV\r\nPASV\r\nABOR", [])
-        codes = [c.read_reply()[0] for _ in range(4)]
+        codes = [c.read_reply()[0] for _ in range(3)]
         self.assertTrue(set(codes[:2]) <= {227, 425}, codes)
-        self.assertEqual(codes[2:], [426, 226])
+        self.assertEqual(codes[2], 226)                     # no transfer: the second PASV has stopped it
         self.in_step(c)
 
     # ---- the connection that ends -------------------------------------------
@@ -202,8 +248,23 @@ class HangingDiskCase(unittest.TestCase):
         self.leave(self.reset, tls=True)
 
     def test_quit(self):
+        """RFC 959 4.1.1: the upload ends first, and the others are served also when the disk takes its time."""
+        server = self.start(max_connections=2)
+        other, c = self.client(server), self.client(server)
+        data = self.hang(c)
+        c.send("QUIT")
+        data.close()
+        self.served(other)
+        self.assertEqual([c.read_reply()[0] for _ in range(2)], [226, 221])
+        self.assertEqual(c.file.readline(), b"")
+        self.assertEqual(os.path.getsize(os.path.join(server.home, "up")), 4000)
+        self.in_step(self.client(server))                        # the slot is free again
+
+    def test_the_client_goes_away_after_quit(self):
         def how(c):
-            self.assertEqual(c.cmd("QUIT")[0], 221)
+            c.send("QUIT")
+            time.sleep(0.2)
+            self.reset(c)
         self.leave(how)
 
     def test_the_client_goes_away_while_its_command_waits(self):

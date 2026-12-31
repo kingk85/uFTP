@@ -246,12 +246,15 @@ class CommandSyntaxTests(RFCTestCase):
         self.assertReply(c, "ALLO 1024", 202)
         self.assertReply(c, "ALLO 1024 R 80", 202)
 
+    def test_acct_is_superfluous(self):
+        """RFC 959 5.4: 202 for a server that needs no account."""
+        self.assertReply(self.connect(), "ACCT account", 202)
+
     def test_not_implemented_commands_are_502(self):
         """RFC 959: 502 for a known command that is not implemented (500 = unknown)."""
         c = self.connect()
         for command in ("REIN", "STOU", "SMNT /somewhere"):
             self.assertReply(c, command, 502)
-        self.assertReply(c, "ACCT account", 502)
         self.assertReply(c, "PWD", 257)       # REIN did not change the session
 
     def test_noop_and_abor_without_transfer(self):
@@ -388,8 +391,7 @@ class RestTests(RFCTestCase):
         c = self.connect()
         self.assertReply(c, "REST 4", 350)
         self.assertReply(c, "PORT " + port_argument(HOST, port), 200)
-        data, _ = listener.accept()
-        self.assertEqual(c.download("RETR data.bin", data), (226, b"456789"))
+        self.assertEqual(c.active_download("RETR data.bin", listener), (226, b"456789"))
 
     def test_a_new_rest_replaces_the_previous_one(self):
         self.make_file("data.bin", b"0123456789")
@@ -1355,8 +1357,7 @@ class ActiveModeTests(RFCTestCase):
         self.addCleanup(listener.close)
         c = self.connect()
         self.assertReply(c, "PORT " + port_argument(HOST, port), 200)
-        data, _ = listener.accept()
-        self.assertEqual(c.download("RETR active.txt", data), (226, b"active mode"))
+        self.assertEqual(c.active_download("RETR active.txt", listener), (226, b"active mode"))
 
     def test_port_to_a_port_nobody_listens_on_is_425_and_the_session_goes_on(self):
         """RFC 959: 425 when the data connection can not be opened. The client used to be
@@ -1365,20 +1366,23 @@ class ActiveModeTests(RFCTestCase):
         closed, port = listening_socket()
         closed.close()
         c = self.connect()
-        self.assertReply(c, "PORT " + port_argument(HOST, port), 425)
+        self.assertReply(c, "PORT " + port_argument(HOST, port), 200)
+        self.assertReply(c, "LIST", 150)
+        self.assertEqual(c.read_reply()[0], 425)
         self.assertReply(c, "LIST", 425)          # no data connection is left over
         self.assertReply(c, "NOOP", 200)          # and the session is alive
         listener, port = listening_socket()
         self.addCleanup(listener.close)
         self.assertReply(c, "PORT " + port_argument(HOST, port), 200)
-        data, _ = listener.accept()
-        self.assertEqual(c.download("RETR again.txt", data), (226, b"second try"))
+        self.assertEqual(c.active_download("RETR again.txt", listener), (226, b"second try"))
 
     def test_eprt_to_a_port_nobody_listens_on_is_425(self):
         closed, port = listening_socket()
         closed.close()
         c = self.connect()
-        self.assertReply(c, "EPRT |1|%s|%d|" % (HOST, port), 425)
+        self.assertReply(c, "EPRT |1|%s|%d|" % (HOST, port), 200)
+        self.assertReply(c, "LIST", 150)
+        self.assertEqual(c.read_reply()[0], 425)
         self.assertReply(c, "NOOP", 200)
 
     def test_port_syntax_errors_are_501(self):
@@ -1433,8 +1437,7 @@ class ActiveModeTests(RFCTestCase):
         self.addCleanup(listener.close)
         c = self.connect()
         self.assertReply(c, f"EPRT |1|{HOST}|{port}|", 200)
-        data, _ = listener.accept()
-        self.assertEqual(c.download("RETR eprt.txt", data), (226, b"extended active mode"))
+        self.assertEqual(c.active_download("RETR eprt.txt", listener), (226, b"extended active mode"))
 
     def test_eprt_accepts_any_delimiter(self):
         """RFC 2428 section 2: the delimiter is any ASCII character from 33 to 126."""
@@ -1444,8 +1447,7 @@ class ActiveModeTests(RFCTestCase):
             self.addCleanup(listener.close)
             c = self.connect()
             self.assertReply(c, "EPRT " + delimiter.join(["", "1", HOST, str(port), ""]), 200)
-            data, _ = listener.accept()
-            self.assertEqual(c.download("RETR delimiter.txt", data), (226, b"ok"))
+            self.assertEqual(c.active_download("RETR delimiter.txt", listener), (226, b"ok"))
 
     def test_eprt_unsupported_protocol_is_522(self):
         """RFC 2428 section 2: 522 with the list of supported protocols, e.g. (1,2)."""
@@ -1653,27 +1655,26 @@ class DataConnectionReuseTests(RFCTestCase):
         c.sock.sendall(b"PASV\r\nABOR\r\n")
         first = c.read_reply()[0]
         self.assertIn(first, (227, 425))
-        replies = [first]
-        while replies[-1] != 226:          # ABOR answers 426 + 226, or 226 alone
-            replies.append(c.read_reply()[0])
+        self.assertEqual(c.read_reply()[0], 226)           # no transfer in progress: 226 alone
         self.assertReply(c, "NOOP", 200)
         self.assertServerResponds()
 
     def test_port_replaces_a_pending_port(self):
-        """A second PORT/EPRT got no reply: the old worker reset the port of the new one."""
+        """A second PORT/EPRT got no reply: the old worker reset the port of the new one. The address of the
+        last one is used, and nothing is opened to the ones before."""
         self.make_file("data.bin", b"0123456789")
         c = self.connect()
+        replaced, old_port = listening_socket()
+        self.addCleanup(replaced.close)
         listener, port = listening_socket()
         self.addCleanup(listener.close)
+        self.assertReply(c, "PORT " + port_argument(HOST, old_port), 200)
+        self.assertReply(c, f"EPRT |1|{HOST}|{old_port}|", 200)
         self.assertReply(c, "PORT " + port_argument(HOST, port), 200)
-        unused, _ = listener.accept()
-        self.addCleanup(unused.close)
-        self.assertReply(c, f"EPRT |1|{HOST}|{port}|", 200)
-        unused, _ = listener.accept()
-        self.addCleanup(unused.close)
-        self.assertReply(c, "PORT " + port_argument(HOST, port), 200)
-        data, _ = listener.accept()
-        self.assertEqual(c.download("RETR data.bin", data), (226, b"0123456789"))
+        self.assertEqual(c.active_download("RETR data.bin", listener), (226, b"0123456789"))
+        replaced.settimeout(0.5)
+        with self.assertRaises(socket.timeout):
+            replaced.accept()
 
     def test_switch_between_active_and_passive(self):
         self.make_file("data.bin", b"0123456789")
@@ -1681,14 +1682,11 @@ class DataConnectionReuseTests(RFCTestCase):
         listener, port = listening_socket()
         self.addCleanup(listener.close)
         self.assertReply(c, "PORT " + port_argument(HOST, port), 200)
-        unused, _ = listener.accept()
-        self.addCleanup(unused.close)
         self.assertEqual(c.download("RETR data.bin", c.pasv()), (226, b"0123456789"))
         pending = c.pasv()
         self.addCleanup(pending.close)
         self.assertReply(c, "PORT " + port_argument(HOST, port), 200)
-        data, _ = listener.accept()
-        self.assertEqual(c.download("RETR data.bin", data), (226, b"0123456789"))
+        self.assertEqual(c.active_download("RETR data.bin", listener), (226, b"0123456789"))
         self.assertServerResponds()
 
 
@@ -2056,10 +2054,9 @@ class ListOptionsTests(RFCTestCase):
 
     def test_options_change_between_listings(self):
         c = self.connect()
-        # note: only the first option letter is read, so "LIST -la" does not show hidden
-        # files (pre-existing limitation, see problemi_aperti.md)
         for command, hidden_expected in (("LIST -a", True), ("NLST", False), ("LIST -A", True),
-                                         ("STAT -a .", True), ("LIST", False), ("STAT .", False)):
+                                         ("STAT -a .", True), ("LIST", False), ("STAT .", False),
+                                         ("LIST -la", True), ("LIST -l", False), ("STAT -la .", True), ("STAT -l .", False)):
             if command.startswith("STAT"):
                 code, listing = c.cmd(command)
                 listing = listing.encode()
@@ -2132,7 +2129,7 @@ class TransferInProgressTests(RFCTestCase):
         self.assertNotIn(".hidden_in_home", text)          # its own options, not -a
         names = self.receive(port)
         self.assertEqual(c.read_reply()[0], 226)
-        self.assertEqual(sorted(names.decode().split()), ["one.txt", "two.txt"])
+        self.assertEqual(sorted(names.decode().split()), ["first/one.txt", "first/two.txt"])
 
     def test_second_retr_is_refused(self):
         c = self.connect()
@@ -2568,31 +2565,20 @@ class ActiveModeTlsTests(RFCTestCase):
         self.assertReply(c, "PROT P", 200)
         return c
 
-    def open_active(self, c, command="PORT"):
-        """Announce a listening port and accept the connection of the server."""
+    def open_active(self, c, transfer, command="PORT"):
+        """Announce a listening port, send the transfer command and accept the connection that the server opens for it."""
         listener, port = listening_socket()
         self.addCleanup(listener.close)
         if command == "PORT":
             self.assertReply(c, "PORT " + port_argument(HOST, port), 200)
         else:
             self.assertReply(c, "EPRT |1|%s|%d|" % (HOST, port), 200)
+        self.assertReply(c, transfer, 150)
         connection, _ = listener.accept()
         connection.settimeout(10)
         return connection
 
-    def test_protected_download_handshake_before_the_command(self):
-        self.make_file("active-tls.txt", b"protected, active mode")
-        c = self.protected_session()
-        data = c.data_tls(raw=self.open_active(c))
-        self.assertEqual(c.download("RETR active-tls.txt", data), (226, b"protected, active mode"))
-
-    def test_protected_download_handshake_after_the_150(self):
-        """Some clients start TLS on the data connection only after the 150 reply."""
-        self.make_file("late.txt", b"late handshake")
-        c = self.protected_session()
-        connection = self.open_active(c)
-        self.assertEqual(c.cmd("RETR late.txt")[0], 150)
-        data = c.data_tls(raw=connection)
+    def read_all(self, data):
         received = b""
         while True:
             chunk = data.recv(65536)
@@ -2600,13 +2586,27 @@ class ActiveModeTlsTests(RFCTestCase):
                 break
             received += chunk
         data.close()
-        self.assertEqual(received, b"late handshake")
+        return received
+
+    def test_protected_download(self):
+        self.make_file("active-tls.txt", b"protected, active mode")
+        c = self.protected_session()
+        data = c.data_tls(raw=self.open_active(c, "RETR active-tls.txt"))
+        self.assertEqual(self.read_all(data), b"protected, active mode")
+        self.assertEqual(c.read_reply()[0], 226)
+
+    def test_protected_download_with_a_late_handshake(self):
+        """Some clients start TLS on the data connection a while after it is open."""
+        self.make_file("late.txt", b"late handshake")
+        c = self.protected_session()
+        connection = self.open_active(c, "RETR late.txt")
+        time.sleep(1)
+        self.assertEqual(self.read_all(c.data_tls(raw=connection)), b"late handshake")
         self.assertEqual(c.read_reply()[0], 226)
 
     def test_protected_upload_with_eprt(self):
         c = self.protected_session()
-        data = c.data_tls(raw=self.open_active(c, "EPRT"))
-        self.assertEqual(c.cmd("STOR uploaded.txt")[0], 150)
+        data = c.data_tls(raw=self.open_active(c, "STOR uploaded.txt", "EPRT"))
         data.sendall(b"uploaded in active mode")
         data.unwrap().close()
         self.assertEqual(c.read_reply()[0], 226)
@@ -2616,12 +2616,11 @@ class ActiveModeTlsTests(RFCTestCase):
     def test_protected_listing_and_a_second_transfer_on_the_same_session(self):
         self.make_file("one.txt", b"1")
         c = self.protected_session()
-        data = c.data_tls(raw=self.open_active(c))
-        code, listing = c.download("LIST", data)
-        self.assertEqual(code, 226)
+        listing = self.read_all(c.data_tls(raw=self.open_active(c, "LIST")))
+        self.assertEqual(c.read_reply()[0], 226)
         self.assertIn(b"one.txt", listing)
-        data = c.data_tls(raw=self.open_active(c))
-        self.assertEqual(c.download("RETR one.txt", data), (226, b"1"))
+        self.assertEqual(self.read_all(c.data_tls(raw=self.open_active(c, "RETR one.txt"))), b"1")
+        self.assertEqual(c.read_reply()[0], 226)
         self.assertEqual(c.cmd("NOOP")[0], 200)
 
 
@@ -2700,19 +2699,18 @@ class TlsTests(RFCTestCase):
             received = b""
         self.assertEqual(received, b"", "the pre-AUTH data connection was not closed")
 
-    def test_active_data_connection_from_before_auth_is_dropped(self):
+    def test_a_port_from_before_auth_is_dropped(self):
         self.make_file("secret.txt", b"POST-TLS-SECRET")
         listener, port = listening_socket()
         self.addCleanup(listener.close)
         c = self.connect()
         self.assertReply(c, "PORT " + port_argument(HOST, port), 200)
-        data, _ = listener.accept()
-        self.addCleanup(data.close)
         c.start_tls()
         c.login()
         self.assertReply(c, "RETR secret.txt", 425)
-        data.settimeout(3)
-        self.assertEqual(data.recv(100), b"", "the pre-AUTH data connection was not closed")
+        listener.settimeout(1)
+        with self.assertRaises(socket.timeout, msg="the address given before AUTH was used"):
+            listener.accept()
 
     def test_pending_rnfr_and_rest_do_not_survive_auth(self):
         self.make_file("data.bin", b"0123456789")

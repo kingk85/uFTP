@@ -6,7 +6,8 @@
 /* What the server remembers of the addresses that connect: the logins that failed and the new connections of the last minute.
    Each table holds at most ADDRESS_TABLE_SIZE addresses and takes memory only for the ones it holds; when it is full the one not
    seen for the longest time is forgotten. The addresses that are blocked have a table of their own, so that a flood of new
-   addresses does not free them. The key is the one of addressKey.h. Used by the control thread only. */
+   addresses does not free them. The key is the one of addressKey.h. `now` is monotonicSeconds(): with the
+   clock of the system, one that goes back made a block longer. Used by the control thread only. */
 #ifndef ADDRESS_TABLE_SIZE
 #define ADDRESS_TABLE_SIZE 4096
 #endif

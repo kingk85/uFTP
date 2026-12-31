@@ -143,11 +143,10 @@ class ProtTests(unittest.TestCase):
             listener.bind((HOST, 0))
             listener.listen(1)
             port = listener.getsockname()[1]
-            c.send("PORT 127,0,0,1,%d,%d" % (port // 256, port % 256))
+            self.assertEqual(c.cmd("PORT 127,0,0,1,%d,%d" % (port // 256, port % 256))[0], 200)
+            self.assertEqual(c.cmd("RETR big")[0], 150)
             raw, _ = listener.accept()
-        self.assertEqual(c.read_reply()[0], 200)
         data = self.wrap(c, raw)
-        self.assertEqual(c.cmd("RETR big")[0], 150)
         start = data.recv(1000)
         self.prot(c, "C")
         self.assertEqual(start + self.read(data), BIG)

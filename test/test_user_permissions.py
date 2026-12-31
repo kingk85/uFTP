@@ -242,14 +242,10 @@ class ConfigurationTests(unittest.TestCase):
     def test_read_only_together_with_permissions_stops_the_server(self):
         self.assertIn("READ_ONLY_0", self.stops(READ_ONLY_0="true", PERMISSIONS_0="list"))
 
-    def test_an_empty_value_is_the_same_as_not_set_so_nothing_is_written_for_none(self):
-        """The configuration reader drops a value that is empty: the option is not set. To forbid everything the word is `none`."""
-        server = UFTPTestServer(port=self.port, idle_timeout=60, extra_config={"PERMISSIONS_0": ""})
-        self.addCleanup(server.stop)
-        server.start()
-        c = FtpControl(self.port, server.user, server.password)
-        self.addCleanup(c.close)
-        self.assertEqual(c.upload("STOR any.txt", c.pasv(), b"x"), 226)
+    def test_an_empty_value_stops_the_server(self):
+        """Up to 4.4.0 it was the same as not set: every permission. To forbid everything the word is `none`."""
+        self.assertIn("PERMISSIONS_0 is empty", self.stops(PERMISSIONS_0=""))
+        self.assertIn("READ_ONLY_0 is empty", self.stops(READ_ONLY_0=""))
 
     def test_read_only_must_be_true_or_false(self):
         self.assertIn("READ_ONLY_0", self.stops(READ_ONLY_0="yes"))

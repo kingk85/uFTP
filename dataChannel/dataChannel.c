@@ -78,10 +78,11 @@ static void recordTransfer(ftpDataType *ftpData, int theSocketId, const char *ab
 
     logTransferRecord(ftpData->clients[theSocketId].clientIpAddress, bytes, ftpPath, direction,
                       ftpData->clients[theSocketId].login.name.text, complete,
-                      startedAt != 0 ? (long long int)(time(NULL) - startedAt) : 0);
+                      startedAt != 0 ? (long long int)(monotonicSeconds() - startedAt) : 0);
 }
 static int processListNlst(cleanUpWorkerArgs *args);
 static int processRetr(cleanUpWorkerArgs *args);
+static int openActiveConnection(cleanUpWorkerArgs *args);
 
 /* A worker that is stopped while it has a file to transfer leaves a note, and the control thread writes the log when it has joined it: a thread that
    has been cancelled does as little as it can. */
@@ -251,8 +252,9 @@ static int processStorAppe(cleanUpWorkerArgs *args)
     const char *command = ftpData->clients[theSocketId].workerData.theCommandReceived;
 
     int isAppe = compareStringCaseInsensitive((char *)command, "APPE", strlen("APPE")) == 1;
+    int atTheEnd = isAppe && restartPos == 0;       /* RFC 3659 5.3: after REST, APPE does what STOR does */
 
-    ftpData->clients[theSocketId].workerData.transferStartedAt = time(NULL);
+    ftpData->clients[theSocketId].workerData.transferStartedAt = monotonicSeconds();
 
     struct stat before;
     int isNewFile = (stat(filePath, &before) != 0);
@@ -263,28 +265,11 @@ static int processStorAppe(cleanUpWorkerArgs *args)
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &fileCancelState);
 
     /* UMASK: a new file is made with its permissions, without a moment in which it has more */
-    if (isNewFile && (isAppe || restartPos == 0))
-        file = FILE_CreateWithMask(filePath, ftpData->clients[theSocketId].login.fileMask, isAppe ? "ab" : "wb");
+    if (isNewFile && restartPos == 0)
+        file = FILE_CreateWithMask(filePath, ftpData->clients[theSocketId].login.fileMask, atTheEnd ? "ab" : "wb");
 
-    if (file == NULL) {
-    #ifdef LARGE_FILE_SUPPORT_ENABLED
-        if (isAppe) {
-            file = fopen64(filePath, "ab");
-        } else if (restartPos > 0) {
-            file = fopen64(filePath, "r+b");
-        } else {
-            file = fopen64(filePath, "wb");
-        }
-    #else
-        if (isAppe) {
-            file = fopen(filePath, "ab");
-        } else if (restartPos > 0) {
-            file = fopen(filePath, "r+b");
-        } else {
-            file = fopen(filePath, "wb");
-        }
-    #endif
-    }
+    if (file == NULL)
+        file = FILE_OpenToWrite(filePath, atTheEnd ? "ab" : (restartPos > 0 ? "r+b" : "wb"));
 
     int openError = errno;
     ftpData->clients[theSocketId].workerData.theStorFile = file;
@@ -311,8 +296,8 @@ static int processStorAppe(cleanUpWorkerArgs *args)
     }
 
     /* not at the beginning of the file, over what is there */
-    if (!isAppe && restartPos > 0 && fseeko(file, restartPos, SEEK_SET) != 0) {
-        LOG_ACCESS(ftpData, theSocketId, "STOR %s failed: %s", filePath, strerror(errno));
+    if (restartPos > 0 && fseeko(file, restartPos, SEEK_SET) != 0) {
+        LOG_ACCESS(ftpData, theSocketId, "%s %s failed: %s", isAppe ? "APPE" : "STOR", filePath, strerror(errno));
         recordTransfer(ftpData, theSocketId, filePath, 0, 'i', 0);
         (void)closeStorFile(ftpData, theSocketId);
         ftpData->clients[theSocketId].workerData.commandProcessed = 1;
@@ -365,6 +350,7 @@ static int processStorAppe(cleanUpWorkerArgs *args)
                     errno = ENOTCONN;
                     bytesRead = -1;
                 } else {
+                    ERR_clear_error();
                     bytesRead = SSL_read(ftpData->clients[theSocketId].workerData.serverSsl,
                                          block, readSize);
                 }
@@ -442,7 +428,7 @@ static int processStorAppe(cleanUpWorkerArgs *args)
                 }
             }
 
-            ftpData->clients[theSocketId].lastActivityTimeStamp = (int)time(NULL);
+            ftpData->clients[theSocketId].lastActivityTimeStamp = monotonicSeconds();
 
             if (recordEnded) {
                 break;      /* end-of-file marker: what follows is not part of the file */
@@ -485,7 +471,7 @@ static int processStorAppe(cleanUpWorkerArgs *args)
 }
 
 /* "The data connection is ready": from now on a transfer command is accepted (see
-   giveCommandToDataWorker). It must be set BEFORE the reply of PASV/EPSV/PORT/EPRT is written: a client
+   giveCommandToDataWorker). It must be set BEFORE the reply of PASV/EPSV is written: a client
    sends STOR/RETR/LIST as soon as it has read the reply, and the control thread, if the worker was not
    yet running again after the write, answered 425 "Use PORT or PASV first" (seen with the control
    connection in TLS, under load). It is set under the mutex that the control thread takes to read it. */
@@ -504,9 +490,9 @@ static void fixDataProtection(ftpDataType *ftpData, int theSocketId)
     pthread_mutex_unlock(&ftpData->clients[theSocketId].conditionMutex);
 }
 
-/* The reply of PASV/EPSV/PORT/EPRT (227, 229, 200) is sent by the worker between these
-   two calls. It must not be cut by pthread_cancel (write() is a cancellation point),
-   and replaceDataWorker() must know whether it has been sent. */
+/* The reply of PASV/EPSV (227, 229) is sent by the worker between these two calls (the one
+   of PORT/EPRT by the control thread, see startActiveDataChannel).
+   It must not be cut by pthread_cancel (write() is a cancellation point), and replaceDataWorker() must know whether it has been sent. */
 static int dataReplyBegin(void)
 {
     int previousCancelState;
@@ -670,6 +656,7 @@ static int acceptConnection(cleanUpWorkerArgs *args)
             if (ftpData->clients[theSocketId].workerData.socketConnection != -1)
             {
                 ftpData->clients[theSocketId].workerData.socketIsConnected = 1;
+                __atomic_store_n(&ftpData->clients[theSocketId].dataConnectionOpened, 1, __ATOMIC_RELEASE);
                 fixDataProtection(ftpData, theSocketId);
                 #ifdef OPENSSL_ENABLED
                 if (ftpData->clients[theSocketId].workerData.dataIsTls == 1)
@@ -693,65 +680,68 @@ static int acceptConnection(cleanUpWorkerArgs *args)
         else
             my_printf("\n Socket already connected");
     }
-  else if (ftpData->clients[theSocketId].workerData.activeModeOn == 1)
-  {
-    my_printf("\n -----------------  CREATING ACTIVE SOCKET --------------!");
-    if (ftpData->clients[theSocketId].workerData.addressType == 1)
-        ftpData->clients[theSocketId].workerData.socketConnection = createActiveSocket(ftpData->clients[theSocketId].workerData.connectionPort, ftpData->clients[theSocketId].workerData.activeIpAddress, &ftpData->clients[theSocketId].workerData.socketConnection);
-    #ifdef IPV6_ENABLED
-    else if (ftpData->clients[theSocketId].workerData.addressType == 2)
-        ftpData->clients[theSocketId].workerData.socketConnection = createActiveSocketV6(ftpData->clients[theSocketId].workerData.connectionPort, ftpData->clients[theSocketId].workerData.activeIpAddress, &ftpData->clients[theSocketId].workerData.socketConnection);    
-    #endif
-    if (ftpData->clients[theSocketId].workerData.socketConnection < 0)
-    {
-        /* The client announced a port where nobody listens, or that is not reachable: its
-           doing, not a problem of the server. RFC 959: 425, and the session goes on (the
-           client can send another PORT). It used to be disconnected, with no reply. */
-        LOG_CLIENT(ftpData, theSocketId, LOG_DEBUG_PREFIX, "active data connection to %s port %d failed: %s",
-                   ftpData->clients[theSocketId].workerData.activeIpAddress, ftpData->clients[theSocketId].workerData.connectionPort, strerror(errno));
-
-        int failedCancelState = dataReplyBegin();
-        returnCode = socketPrintf(ftpData, theSocketId, "s", "425 Can't open data connection.\r\n");
-        dataReplyEnd(ftpData, theSocketId, returnCode, failedCancelState);
-
-        if (returnCode <= 0)
-        {
-            ftpData->clients[theSocketId].closeTheClient = 1;
-        }
-
-        return -1;
-    }
-
-    dataConnectionIsReady(ftpData, theSocketId);
-    int previousCancelState = dataReplyBegin();
-    returnCode = socketPrintf(ftpData, theSocketId, "s", "200 connection accepted\r\n");
-    dataReplyEnd(ftpData, theSocketId, returnCode, previousCancelState);
-
-    if (returnCode <= 0)
-    {
-        ftpData->clients[theSocketId].closeTheClient = 1;
-        my_printf("\n Closing the client 5");
-        return -1;
-    }
-
-    ftpData->clients[theSocketId].workerData.socketIsConnected = 1;
-    fixDataProtection(ftpData, theSocketId);
-
-    #ifdef OPENSSL_ENABLED
-    /* RFC 4217 section 7: the server is the TLS server on the data connection also when
-       it is the one that opens the TCP connection. The handshake starts after the 200:
-       the client waits for it before it starts TLS. */
-    if (ftpData->clients[theSocketId].workerData.dataIsTls == 1)
-    {
-        if (acceptSSLConnection(theSocketId, ftpData) < 0)
-        {
-            return -1;
-        }
-    }
-    #endif
-  }
 
   return 1;
+}
+
+/* Active mode (PORT, EPRT): the connection to the client is opened when the transfer command has arrived (RFC 959 section 3.2: the
+   client must listen before that command, not before PORT). It used to be opened by PORT, which was answered 425 when nobody was
+   listening yet. Returns 1, or -1 when there is no connection: the final reply of the command is the one of the cleanup. */
+static int openActiveConnection(cleanUpWorkerArgs *args)
+{
+    ftpDataType *ftpData = args->ftpData;
+    int theSocketId = args->socketId;
+    workerDataType *worker = &ftpData->clients[theSocketId].workerData;
+
+    /* for QUIT (transferIsInProgress): the attempt has its own limit of time */
+    __atomic_store_n(&ftpData->clients[theSocketId].dataConnectionOpened, 1, __ATOMIC_RELEASE);
+
+    if (worker->addressType == 1)
+        worker->socketConnection = createActiveSocket(worker->connectionPort, worker->activeIpAddress, &worker->socketConnection);
+    #ifdef IPV6_ENABLED
+    else if (worker->addressType == 2)
+        worker->socketConnection = createActiveSocketV6(worker->connectionPort, worker->activeIpAddress, &worker->socketConnection);
+    #endif
+
+    if (worker->socketConnection < 0)
+    {
+        /* The client announced a port where nobody listens, or that is not reachable: its doing, not a problem of the server.
+           RFC 959: 425 after the 150, and the session goes on (the client can send another PORT). */
+        int connectError = errno;
+        const char *command = worker->theCommandReceived;
+
+        LOG_CLIENT(ftpData, theSocketId, LOG_DEBUG_PREFIX, "active data connection to %s port %d failed: %s",
+                   worker->activeIpAddress, worker->connectionPort, strerror(connectError));
+
+        if (strncasecmp(command, "RETR", 4) == 0)
+        {
+            LOG_ACCESS(ftpData, theSocketId, "RETR %s failed: can not open the data connection: %s", ftpData->clients[theSocketId].fileToRetr.text, strerror(connectError));
+            recordTransfer(ftpData, theSocketId, ftpData->clients[theSocketId].fileToRetr.text, 0, 'o', 0);
+        }
+        else if (strncasecmp(command, "STOR", 4) == 0 || strncasecmp(command, "APPE", 4) == 0)
+        {
+            LOG_ACCESS(ftpData, theSocketId, "%.4s %s failed: can not open the data connection: %s", command, ftpData->clients[theSocketId].fileToStor.text, strerror(connectError));
+            recordTransfer(ftpData, theSocketId, ftpData->clients[theSocketId].fileToStor.text, 0, 'i', 0);
+        }
+        else
+        {
+            LOG_ACCESS(ftpData, theSocketId, "%.4s failed: can not open the data connection: %s", command, strerror(connectError));
+        }
+
+        snprintf(worker->theCommandResponse, STRING_SZ_SMALL, "425 Can't open data connection.\r\n");
+        worker->commandProcessed = 1;
+        return -1;
+    }
+
+    worker->socketIsConnected = 1;
+
+    #ifdef OPENSSL_ENABLED
+    /* RFC 4217 section 7: the server is the TLS server on the data connection also when it is the one that opens the TCP connection. */
+    if (worker->dataIsTls == 1 && acceptSSLConnection(theSocketId, ftpData) < 0)
+        return -1;
+    #endif
+
+    return 1;
 }
 
 static int processRetr(cleanUpWorkerArgs *args)
@@ -760,7 +750,7 @@ static int processRetr(cleanUpWorkerArgs *args)
 	int theSocketId = args->socketId;
     long long int writenSize = 0, writeReturn = 0;
 
-    ftpData->clients[theSocketId].workerData.transferStartedAt = time(NULL);
+    ftpData->clients[theSocketId].workerData.transferStartedAt = monotonicSeconds();
     ftpData->clients[theSocketId].workerData.transferBytes = 0;
 
     my_printf("\n ftpData->clients[theSocketId].workerData.transferRestartAtByte = %lld", ftpData->clients[theSocketId].workerData.transferRestartAtByte);
@@ -820,6 +810,7 @@ static int processListNlst(cleanUpWorkerArgs *args)
 	int returnCode = 0;
 
     int theFiles = 0, theCommandType = 0;
+    const char *nameAsTyped = "";
 
     if (compareStringCaseInsensitive(ftpData->clients[theSocketId].workerData.theCommandReceived, "MLSD", strlen("MLSD")) == 1)
     {
@@ -839,12 +830,15 @@ static int processListNlst(cleanUpWorkerArgs *args)
     if (compareStringCaseInsensitive(ftpData->clients[theSocketId].workerData.theCommandReceived, "LIST", strlen("LIST")) == 1)
         theCommandType = COMMAND_TYPE_LIST;
     else if (compareStringCaseInsensitive(ftpData->clients[theSocketId].workerData.theCommandReceived, "NLST", strlen("NLST")) == 1)
+    {
         theCommandType = COMMAND_TYPE_NLST;
+        nameAsTyped = getFtpCommandArg("NLST", ftpData->clients[theSocketId].workerData.theCommandReceived, 1);
+    }
 
     /* listPath and the options are not touched by the control thread while this worker
        has a command (dataWorkerHasCommand() in ftpCommandElaborate.c) */
     returnCode = writeListDataInfoToSocket(ftpData, theSocketId,
-                                           ftpData->clients[theSocketId].listPath.text,
+                                           ftpData->clients[theSocketId].listPath.text, nameAsTyped,
                                            ftpData->clients[theSocketId].workerData.ftpCommand.commandOps.text,
                                            &theFiles, theCommandType, &ftpData->clients[theSocketId].workerData.memoryTable);
     if (returnCode <= 0)
@@ -874,8 +868,8 @@ void *connectionWorkerHandle(cleanUpWorkerArgs *args)
 
   my_printf("\n -----------------  WORKER CREATED --------------!");
 
-  // deal with connections
-  if (acceptConnection(args) != 1)
+  // deal with connections (in active mode there is none until the transfer command arrives)
+  if (ftpData->clients[theSocketId].workerData.activeModeOn != 1 && acceptConnection(args) != 1)
   {
     my_printf("\n Connection error on the worker, exit from thread.");
     goto data_channel_exit;
@@ -886,7 +880,7 @@ void *connectionWorkerHandle(cleanUpWorkerArgs *args)
   while (1)
   {
 
-    if (ftpData->clients[theSocketId].workerData.socketIsConnected > 0)
+    if (ftpData->clients[theSocketId].workerData.socketIsConnected > 0 || ftpData->clients[theSocketId].workerData.activeModeOn == 1)
     {
     	my_printf("\nWorker %d is waiting for commands!", theSocketId);
         //Conditional lock on tconditionVariablehread actions
@@ -902,6 +896,12 @@ void *connectionWorkerHandle(cleanUpWorkerArgs *args)
             pthread_cond_wait(&ftpData->clients[theSocketId].conditionVariable, &ftpData->clients[theSocketId].conditionMutex);
         }
         pthread_cleanup_pop(1);
+
+        if (ftpData->clients[theSocketId].workerData.activeModeOn == 1 && openActiveConnection(args) != 1)
+        {
+            my_printf("\nWorker %d: no active data connection!", theSocketId);
+            break;
+        }
 
         if (ftpData->clients[theSocketId].workerData.commandReceived == 1 &&
             (compareStringCaseInsensitive(ftpData->clients[theSocketId].workerData.theCommandReceived, "STOR", strlen("STOR")) == 1 || 

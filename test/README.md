@@ -41,6 +41,7 @@ UFTP_BIN=/path/to/uFTP test/run_tests.sh --no-build    test another binary
 | `test_users_reload.py` | `SIGHUP` and `uftpctl reload`: the users are read again |
 | `test_rename_sequence.py` | `RNTO` comes right after `RNFR` |
 | `test_review_findings.py` | Regression tests for the problems found in a review of the code (all fixed) |
+| `test_second_review_findings.py` | Regression tests for a second review: the clock of the system that moves, `BLOCK_USER_n` with gaps, options without a value, uploads into a FIFO, TLS errors between clients, `ABOR` without a transfer, links to the configuration |
 | `test_control_thread.py` | The control thread does not wait for a client with a slow command |
 | `test_accept_and_root_home.py` | No free descriptors, many connections, permissions with `HOME = /` |
 | `test_file_permissions.py` | File permissions in `HASH`/`X*`, `MFMT`, `DELE`, `RMD`, rename, `MLSD`; the group 0 |
@@ -57,6 +58,7 @@ UFTP_BIN=/path/to/uFTP test/run_tests.sh --no-build    test another binary
 | `test_control_socket.py` | `CONTROL_SOCKET` and `uftpctl` |
 | `test_health.py` | `HEALTH_PORT`: liveness, readiness, metrics |
 | `test_interrupted_listing.py` | A listing whose data connection is closed by the client: `426`, and the session goes on |
+| `test_active_mode.py` | `PORT` and `EPRT`: the server connects when the transfer command arrives; ports that refuse or do not answer |
 | `test_interrupted_transfers.py` | A transfer that is interrupted leaves a line in the log |
 | `test_key_password.py` | `TLS_KEY_PASSWORD_FILE`: a private key that is protected by a password |
 | `test_address_table.py` | The tables of the addresses (failed logins, new connections), also in C with the sanitizers |

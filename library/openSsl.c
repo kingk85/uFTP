@@ -386,6 +386,7 @@ int tlsShutdownBounded(SSL *ssl, int fd, int sendTimeoutMs, int peerTimeoutMs, c
 
     for (;;)
     {
+        ERR_clear_error();
         result = SSL_shutdown(ssl);
         if (result >= 0)
             break;
@@ -407,6 +408,7 @@ int tlsShutdownBounded(SSL *ssl, int fd, int sendTimeoutMs, int peerTimeoutMs, c
         if (!waitSocketEvent(fd, POLLIN, deadline - monotonicMilliseconds(), stopRequested))
             break;
 
+        ERR_clear_error();
         result = SSL_shutdown(ssl);
         if (result >= 0)
             break;
@@ -462,6 +464,7 @@ int tlsWriteBounded(SSL *ssl, int fd, const void *buffer, int length, int timeou
     while (written < length)
     {
         errno = 0;
+        ERR_clear_error();           /* one left by another client would be taken for an error of this write */
         int result = SSL_write(ssl, (const char *)buffer + written, length - written);
 
         if (result > 0)

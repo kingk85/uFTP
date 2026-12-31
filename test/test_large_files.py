@@ -92,18 +92,9 @@ class LargeFileTests(unittest.TestCase):
     def test_offsets_that_are_not_possible(self):
         self.make(10, (0, b"0123456789"))
         data = self.c.pasv()
-        code_of_rest, _ = self.c.cmd("REST 999999999999999999")
-        self.assertIn(code_of_rest, (350, 554))
-        code = self.c.upload("STOR big", data, b"x")
-        if code == 226:
-            size = os.path.getsize(self.path)
-            if code_of_rest == 350:                                     # some file systems (tmpfs) have files of this size
-                self.assertEqual((size, self.read(0, 10)), (10 ** 18, b"0123456789"))
-            else:
-                self.assertEqual((size, self.read(0, 10)), (1, b"x"))   # the REST was refused: a new file
-        else:
-            self.assertEqual(code, 451)
-            self.assertEqual(self.read(0, 10), b"0123456789")
+        self.assertEqual(self.c.cmd("REST 999999999999999999")[0], 350)
+        self.assertEqual(self.c.upload("STOR big", data, b"x"), 554)    # over the end of the file: it is refused
+        self.assertEqual((os.path.getsize(self.path), self.read(0, 10)), (10, b"0123456789"))
         for offset in ("-1", "1x", "", "1" * 19):
             self.assertEqual(self.c.cmd("REST " + offset)[0], 501)
 

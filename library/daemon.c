@@ -234,22 +234,30 @@ void respawnProcess(void)
     return;
 }
 
+int monotonicSeconds(void)
+{
+	struct timespec now = {0, 0};
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (int)now.tv_sec;
+}
+
 void *watchDog(void * arg)
 {
 	signalBlockReloadInThisThread();
-	__atomic_store_n(&WatchDogTime, (int)time(NULL), __ATOMIC_RELAXED);
+	__atomic_store_n(&WatchDogTime, monotonicSeconds(), __ATOMIC_RELAXED);
 
 	while(1)
 	{
 		//Check if the time is expired
-		if ((int)time(NULL) - __atomic_load_n(&WatchDogTime, __ATOMIC_RELAXED) > WatchDogTimerTimeOut)
+		if (monotonicSeconds() - __atomic_load_n(&WatchDogTime, __ATOMIC_RELAXED) > WatchDogTimerTimeOut)
 		{
 			my_printf("\nWatchDog Time Expired");
 			LOGF_NOW("%sWatchdog: the control loop has been blocked for more than %d seconds, exiting with code 98", LOG_FATAL_PREFIX, WatchDogTimerTimeOut);
 			exit(98);
 		}
 
-		//my_printf("\nWatchDog Time ok %d, %d", (int)time(NULL), WatchDogTime);
+		//my_printf("\nWatchDog Time ok %d, %d", monotonicSeconds(), WatchDogTime);
 
 		sleep(5);
 	}
@@ -262,7 +270,7 @@ void updateWatchDogTime(int theTime)
 
 int watchDogAge(void)
 {
-	int age = (int)time(NULL) - __atomic_load_n(&WatchDogTime, __ATOMIC_RELAXED);
+	int age = monotonicSeconds() - __atomic_load_n(&WatchDogTime, __ATOMIC_RELAXED);
 
 	return age > 0 ? age : 0;
 }

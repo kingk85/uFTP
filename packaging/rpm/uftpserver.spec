@@ -1,5 +1,5 @@
 %global debug_package %{nil}
-%{!?pkgversion:%global pkgversion 4.4.0}
+%{!?pkgversion:%global pkgversion 4.4.1}
 %{!?_unitdir:%global _unitdir /usr/lib/systemd/system}
 
 Name:           uftpserver
